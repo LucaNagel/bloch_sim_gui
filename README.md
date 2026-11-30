@@ -507,15 +507,24 @@ Contributions are welcome. Please:
 
 ## Citation
 
-If you use this simulator in your research, please cite:
+If you use this simulator in your research, please cite it. The *Cite this
+repository* button on the GitHub page gives APA and BibTeX entries from
+[CITATION.cff](https://github.com/LucaNagel/bloch_sim_gui/blob/main/CITATION.cff):
 
 ```bibtex
-@software{blochsimulator_python,
-  title={Python Bloch Equation Simulator GUI and API},
-  author={Luca Nagel},
-  year={2026},
-  url={https://github.com/LucaNagel/bloch_sim_gui}
+@software{blochsimulator,
+  author  = {Nagel, Luca},
+  title   = {{BlochSimulator}: {Python} {Bloch} equation simulator {GUI} and {API}},
+  url     = {https://github.com/LucaNagel/bloch_sim_gui},
+  license = {GPL-3.0-only},
+  version = {2.9.8}
 }
+```
+
+Replace `version` with the release you used. This command prints it:
+
+```bash
+python -c "import blochsimulator; print(blochsimulator.__version__)"
 ```
 
 ## Acknowledgments

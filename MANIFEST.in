@@ -9,6 +9,7 @@ include src/blochsimulator/dynamic_spin_major_wrapper.pyx
 include requirements.txt
 include README.md
 include CHANGELOG.md
+include CITATION.cff
 include LICENSE
 include examples/spin_echo_reproduction.ipynb
 include examples/spin_echo_analysis.ipynb

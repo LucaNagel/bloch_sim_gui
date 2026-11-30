@@ -8,6 +8,7 @@ Usage:
 
 import sys
 import re
+from datetime import date
 from pathlib import Path
 
 
@@ -104,6 +105,23 @@ def main():
         Path("index.html"),
         r'<span id="version-info">v[0-9.]+(?:\.dev[0-9]+)?</span>',
         f'<span id="version-info">v{new_version}</span>',
+    )
+
+    # 9. CITATION.cff and the BibTeX entry in README.md
+    update_file(
+        Path("CITATION.cff"),
+        r"(?m)^version: [0-9.]+(?:\.dev[0-9]+)?$",
+        f"version: {new_version}",
+    )
+    update_file(
+        Path("CITATION.cff"),
+        r'date-released: "[0-9-]+"',
+        f'date-released: "{date.today().isoformat()}"',
+    )
+    update_file(
+        Path("README.md"),
+        r"version = \{[0-9.]+(?:\.dev[0-9]+)?\}",
+        f"version = {{{new_version}}}",
     )
 
     print(f"\nDone! Project version bumped to {new_version}")
