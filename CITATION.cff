@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+message: "If you use this simulator in your research, please cite it as below."
+type: software
+title: "BlochSimulator: Python Bloch equation simulator GUI and API"
+abstract: >-
+  BlochSimulator is a Bloch equation simulator for MRI with a graphical user
+  interface and a Python API. It explores spin physics for RF pulses and
+  gradients and simulates complete Pulseq acquisitions on 3D phantoms,
+  including hyperpolarized kinetics.
+authors:
+  - family-names: Nagel
+    given-names: Luca
+    orcid: "https://orcid.org/0000-0002-5530-6264"
+version: 2.9.8
+date-released: "2026-11-25"
+license: GPL-3.0-only
+repository-code: "https://github.com/LucaNagel/bloch_sim_gui"
+url: "https://github.com/LucaNagel/bloch_sim_gui"
+keywords:
+  - MRI
+  - Bloch equations
+  - simulation
+  - Pulseq
+  - hyperpolarized MRI
