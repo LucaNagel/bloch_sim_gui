@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import (
     QApplication,
@@ -56,9 +56,18 @@ class HeadPhantomDesignerDialog(ExplicitAcceptDialog):
         self.setWindowTitle("Human Head Phantom")
         self.phantom: Optional[HumanHeadPhantom] = None
         self._preview_config = None
+        self._auto_preview_scheduled = False
         self._build_ui()
         self.set_config(config or HeadPhantomConfig())
         self.resize(1250, 820)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.phantom is None and not self._auto_preview_scheduled:
+            # Build the first preview once the window is on screen, so the
+            # inspector is never empty when the dialog opens.
+            self._auto_preview_scheduled = True
+            QTimer.singleShot(0, self.update_preview)
 
     # -- UI --------------------------------------------------------------
     def _build_ui(self):

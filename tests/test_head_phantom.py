@@ -208,3 +208,15 @@ def test_head_dialog_round_trips_config_and_previews():
     assert dialog.result() == dialog.Accepted
     dialog.close()
     app.processEvents()
+
+
+def test_head_dialog_builds_preview_when_shown():
+    app = QApplication.instance() or QApplication([])
+    dialog = HeadPhantomDesignerDialog(config=HeadPhantomConfig(shape=(24, 24, 24)))
+    assert dialog.get_phantom() is None
+    dialog.show()
+    app.processEvents()
+    assert isinstance(dialog.get_phantom(), HumanHeadPhantom)
+    assert dialog.inspector.map_combo.currentText() == "Anatomy labels"
+    dialog.close()
+    app.processEvents()
