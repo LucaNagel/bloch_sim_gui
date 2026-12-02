@@ -70,6 +70,14 @@ from .mouse_phantom import (  # noqa: F401
     build_reference_mouse_anatomy,
     reference_mouse_vascular_graph,
 )
+from .head_phantom import (  # noqa: F401
+    HEAD_TISSUE_LABELS,
+    HeadPhantomConfig,
+    HumanHeadPhantom,
+    build_head_anatomy,
+    head_tissue_table,
+    is_head_phantom,
+)
 from . import pulse_loader  # noqa: F401
 from .sequence import (  # noqa: F401
     ADCEvent,

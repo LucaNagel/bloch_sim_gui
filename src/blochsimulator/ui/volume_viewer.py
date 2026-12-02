@@ -87,9 +87,12 @@ def anatomy_label_lookup_table(phantom):
     """RGBA lookup table of the phantom's tissue labels, None if unknown."""
     if not hasattr(phantom, "tissue_label_names"):
         return None
-    from ..mouse_phantom import MOUSE_TISSUE_COLORS
+    colors = getattr(phantom, "tissue_label_colors", None)
+    if colors is None:
+        from ..mouse_phantom import MOUSE_TISSUE_COLORS
 
-    return np.array([(*color, 255) for color in MOUSE_TISSUE_COLORS], dtype=np.ubyte)
+        colors = MOUSE_TISSUE_COLORS
+    return np.array([(*color, 255) for color in colors], dtype=np.ubyte)
 
 
 class VolumeViewerWidget(QWidget):

@@ -318,6 +318,12 @@ class SpectralPhantom:
         Concentrations are in arbitrary units (typically mM or relative)
     t2_star_map : ndarray, optional
         Spatially-varying T2* map (overrides species T2*)
+    t1_maps, t2_star_maps : dict, optional
+        Per-species voxel maps of T1 and of the transverse decay constant the
+        solver uses (T2*). A species listed here takes its relaxation from the
+        map instead of its scalar values, so one species can span many
+        tissues (e.g. tissue water of an anatomical phantom). ``t2_star_maps``
+        take precedence over ``t2_star_map``.
     b0_map : ndarray, optional
         B0 inhomogeneity map in Hz
     b0_map_ppm : ndarray, optional
@@ -359,6 +365,8 @@ class SpectralPhantom:
     metadata: Dict = field(default_factory=dict)
     coordinate_system: str = "object_xyz"
     affine_ijk_to_xyz_m: Optional[np.ndarray] = None
+    t1_maps: Optional[Dict[str, np.ndarray]] = None
+    t2_star_maps: Optional[Dict[str, np.ndarray]] = None
 
     # Computed fields
     positions: np.ndarray = field(init=False, repr=False)
@@ -435,6 +443,29 @@ class SpectralPhantom:
         # Validate optional maps
         if self.t2_star_map is not None and self.t2_star_map.shape != self.shape:
             raise ValueError("T2* map shape must match phantom shape")
+        species_names = {species.name for species in self.species}
+        for label, maps in (("T1", self.t1_maps), ("T2*", self.t2_star_maps)):
+            if maps is None:
+                continue
+            checked = {}
+            for name, values in maps.items():
+                if name not in species_names:
+                    raise ValueError(f"{label} map for unknown species {name!r}")
+                values = np.asarray(values, dtype=np.float64)
+                if values.shape != self.shape:
+                    raise ValueError(
+                        f"{label} map for '{name}' has shape {values.shape}, "
+                        f"expected {self.shape}"
+                    )
+                if not np.all(np.isfinite(values)) or np.any(values <= 0):
+                    raise ValueError(
+                        f"{label} map for '{name}' must be positive and finite"
+                    )
+                checked[name] = values
+            if label == "T1":
+                self.t1_maps = checked or None
+            else:
+                self.t2_star_maps = checked or None
 
         if self.b0_map is not None and self.b0_map.shape != self.shape:
             raise ValueError("B0 map shape must match phantom shape")
@@ -547,7 +578,10 @@ class SpectralPhantom:
         for species in self.species:
             c = self.concentration_maps[species.name]
             weight = c / np.maximum(total_conc, 1e-10)
-            t1 += weight * species.t1
+            if self.t1_maps and species.name in self.t1_maps:
+                t1 += weight * np.asarray(self.t1_maps[species.name], dtype=float)
+            else:
+                t1 += weight * species.t1
 
         return t1
 
@@ -562,7 +596,11 @@ class SpectralPhantom:
         for species in self.species:
             c = self.concentration_maps[species.name]
             weight = c / np.maximum(total_conc, 1e-10)
-            t2 += weight * species.t2
+            if self.t2_star_maps and species.name in self.t2_star_maps:
+                # Per-species maps hold the transverse decay the solver uses.
+                t2 += weight * np.asarray(self.t2_star_maps[species.name], dtype=float)
+            else:
+                t2 += weight * species.t2
 
         return t2
 
@@ -868,18 +906,14 @@ class SpectralPhantom:
             active = concentration > 0
             if not np.any(active):
                 continue
-            t2_star = (
-                np.asarray(self.t2_star_map, dtype=float)
-                if self.t2_star_map is not None
-                else np.full(self.shape, species.t2_star, dtype=float)
-            )
+            t1_map, t2_star = self.species_relaxation_maps(species.name)
             components.append(
                 (
                     species.name,
                     Phantom(
                         shape=self.shape,
                         fov=self.fov,
-                        t1_map=np.full(self.shape, species.t1, dtype=float),
+                        t1_map=t1_map,
                         t2_map=t2_star,
                         pd_map=concentration,
                         b0_map=b0,
@@ -901,6 +935,45 @@ class SpectralPhantom:
                 )
             )
         return components
+
+    def species_relaxation_maps(
+        self, species_name: str
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Return the (T1, T2*) voxel maps the solver uses for one species."""
+        species = self.get_species(species_name)
+        if species is None:
+            raise ValueError(f"Unknown species: {species_name}")
+        t1_maps = self.t1_maps or {}
+        t2_star_maps = self.t2_star_maps or {}
+        if species_name in t1_maps:
+            t1 = np.asarray(t1_maps[species_name], dtype=float)
+        else:
+            t1 = np.full(self.shape, species.t1, dtype=float)
+        if species_name in t2_star_maps:
+            t2_star = np.asarray(t2_star_maps[species_name], dtype=float)
+        elif self.t2_star_map is not None:
+            t2_star = np.asarray(self.t2_star_map, dtype=float)
+        else:
+            t2_star = np.full(self.shape, species.t2_star, dtype=float)
+        return t1, t2_star
+
+    def _relaxation_map_entries(self):
+        """Yield (kind, species index, map) for every per-species map."""
+        for kind, maps in (("t1", self.t1_maps), ("t2_star", self.t2_star_maps)):
+            for index, species in enumerate(self.species):
+                if maps and species.name in maps:
+                    yield kind, index, np.asarray(maps[species.name])
+
+    @staticmethod
+    def _relaxation_maps_from(species, lookup):
+        """Collect per-species maps from ``lookup(kind, index)`` (None = absent)."""
+        result = {"t1": {}, "t2_star": {}}
+        for kind in result:
+            for index, item in enumerate(species):
+                values = lookup(kind, index)
+                if values is not None:
+                    result[kind][item.name] = np.asarray(values, dtype=np.float64)
+        return result["t1"] or None, result["t2_star"] or None
 
     def _component_m0_map(self, species_name: str) -> np.ndarray:
         m0_map = np.zeros(self.shape + (3,), dtype=np.float64)
@@ -999,6 +1072,12 @@ class SpectralPhantom:
                 {"units": "Hz"},
             ),
         }
+        for kind, index, values in self._relaxation_map_entries():
+            data_vars[f"{kind}_map_species_{index}"] = (
+                spatial_dims,
+                values,
+                {"units": "s", "species": species_names[index]},
+            )
         header = {
             "species": [
                 {
@@ -1082,6 +1161,14 @@ class SpectralPhantom:
             name: np.asarray(ds["initial_mz"].sel(species=name))
             for name in species_names
         }
+        t1_maps, t2_star_maps = cls._relaxation_maps_from(
+            species,
+            lambda kind, index: (
+                np.asarray(ds[f"{kind}_map_species_{index}"])
+                if f"{kind}_map_species_{index}" in ds.data_vars
+                else None
+            ),
+        )
         return cls(
             shape=shape,
             fov=fov,
@@ -1118,6 +1205,8 @@ class SpectralPhantom:
             metadata=dict(header.get("metadata", {})),
             coordinate_system=str(ds.attrs.get("coordinate_system", "object_xyz")),
             affine_ijk_to_xyz_m=affine,
+            t1_maps=t1_maps,
+            t2_star_maps=t2_star_maps,
         )
 
     def save(self, filename: Union[str, Path]) -> None:
@@ -1161,6 +1250,12 @@ class SpectralPhantom:
                 {
                     f"initial_mz_{index}": self.initial_mz_maps[species.name]
                     for index, species in enumerate(self.species)
+                }
+            )
+            arrays.update(
+                {
+                    f"{kind}_map_species_{index}": values
+                    for kind, index, values in self._relaxation_map_entries()
                 }
             )
             np.savez_compressed(
@@ -1213,6 +1308,10 @@ class SpectralPhantom:
                     mz_group.create_dataset(
                         str(index), data=self.initial_mz_maps[species.name]
                     )
+                for kind, index, values in self._relaxation_map_entries():
+                    handle.require_group(f"{kind}_maps").create_dataset(
+                        str(index), data=values
+                    )
         else:
             raise ValueError(f"Unsupported file format: {filename.suffix}")
 
@@ -1251,6 +1350,14 @@ class SpectralPhantom:
                     if bool(data["has_t2_star"])
                     else None
                 )
+                t1_maps, t2_star_maps = cls._relaxation_maps_from(
+                    species,
+                    lambda kind, index: (
+                        np.asarray(data[f"{kind}_map_species_{index}"])
+                        if f"{kind}_map_species_{index}" in data.files
+                        else None
+                    ),
+                )
         elif filename.suffix == ".nc":
             import xarray as xr
 
@@ -1284,6 +1391,15 @@ class SpectralPhantom:
                 t2_star = (
                     handle["t2_star_map"][...] if "t2_star_map" in handle else None
                 )
+                t1_maps, t2_star_maps = cls._relaxation_maps_from(
+                    species,
+                    lambda kind, index: (
+                        handle[f"{kind}_maps"][str(index)][...]
+                        if f"{kind}_maps" in handle
+                        and str(index) in handle[f"{kind}_maps"]
+                        else None
+                    ),
+                )
         else:
             raise ValueError(f"Unsupported file format: {filename.suffix}")
         return cls(
@@ -1310,6 +1426,8 @@ class SpectralPhantom:
             metadata=dict(header.get("metadata", {})),
             coordinate_system=str(header.get("coordinate_system", "object_xyz")),
             affine_ijk_to_xyz_m=header.get("affine_ijk_to_xyz_m"),
+            t1_maps=t1_maps,
+            t2_star_maps=t2_star_maps,
         )
 
     def get_species_properties(self, species_name: str = None) -> Dict[str, np.ndarray]:
@@ -1339,13 +1457,10 @@ class SpectralPhantom:
 
             concentration = self.concentration_maps[species_name].ravel()
             df = np.full(self.nvoxels, self.get_frequency_offset(species_name))
-            t1 = np.full(self.nvoxels, species.t1)
+            t1_map, t2_star_map = self.species_relaxation_maps(species_name)
+            t1 = t1_map.ravel()
             t2 = np.full(self.nvoxels, species.t2)
-
-            if self.t2_star_map is not None:
-                t2_star = self.t2_star_map.ravel()
-            else:
-                t2_star = np.full(self.nvoxels, species.t2_star)
+            t2_star = t2_star_map.ravel()
             initial_mz = self.initial_mz_maps[species_name].ravel()
 
         else:

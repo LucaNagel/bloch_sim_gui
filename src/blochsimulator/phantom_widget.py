@@ -59,6 +59,8 @@ from .ui.phantom_designer import (
     load_any_phantom,
 )
 from .ui.mouse_phantom_designer import MousePhantomDesignerDialog
+from .head_phantom import HeadPhantomConfig, HumanHeadPhantom
+from .ui.head_phantom_designer import HeadPhantomDesignerDialog
 from .ui.volume_viewer import PhantomInspectorWidget, anatomy_label_lookup_table
 from .ui.widgets import compact_image_histogram
 from .ui.default_settings import WorkspaceDefaults
@@ -120,6 +122,7 @@ class PhantomCreatorWidget(QGroupBox):
     nucleus_changed = pyqtSignal(str)
     PHANTOM_DESIGNER_TYPE = "Phantom Designer..."
     MOUSE_PERFUSION_TYPE = "Mouse Perfusion Phantom..."
+    HEAD_PHANTOM_TYPE = "Human Head Phantom..."
     LOAD_FROM_FILE_TYPE = "Load from File..."
 
     def __init__(self, parent=None, settings=None):
@@ -137,6 +140,7 @@ class PhantomCreatorWidget(QGroupBox):
         # lifetime of their parent and let Qt tear down the full tree in order.
         self._retained_spectral_designer_dialogs = []
         self._retained_mouse_designer_dialogs = []
+        self._retained_head_designer_dialogs = []
         self.init_ui()
 
     def init_ui(self):
@@ -150,6 +154,7 @@ class PhantomCreatorWidget(QGroupBox):
             [
                 self.PHANTOM_DESIGNER_TYPE,
                 self.MOUSE_PERFUSION_TYPE,
+                self.HEAD_PHANTOM_TYPE,
                 "Shepp-Logan 2D",
                 "Cylindrical 2D",
                 "Multi-Tissue 2D",
@@ -267,6 +272,7 @@ class PhantomCreatorWidget(QGroupBox):
         external_editor = type_name in {
             self.PHANTOM_DESIGNER_TYPE,
             self.MOUSE_PERFUSION_TYPE,
+            self.HEAD_PHANTOM_TYPE,
             self.LOAD_FROM_FILE_TYPE,
         }
         for widget in (
@@ -293,7 +299,11 @@ class PhantomCreatorWidget(QGroupBox):
                 self.resolution_spin.setValue(32)
         else:
             self.resolution_spin.setMaximum(256)
-        if type_name in {self.PHANTOM_DESIGNER_TYPE, self.MOUSE_PERFUSION_TYPE}:
+        if type_name in {
+            self.PHANTOM_DESIGNER_TYPE,
+            self.MOUSE_PERFUSION_TYPE,
+            self.HEAD_PHANTOM_TYPE,
+        }:
             action_text = "Create New..."
         elif type_name == self.LOAD_FROM_FILE_TYPE:
             action_text = "Load Phantom..."
@@ -350,6 +360,9 @@ class PhantomCreatorWidget(QGroupBox):
         if phantom_type == self.MOUSE_PERFUSION_TYPE:
             self._open_mouse_designer()
             return
+        if phantom_type == self.HEAD_PHANTOM_TYPE:
+            self._open_head_designer()
+            return
 
         try:
             n = self.resolution_spin.value()
@@ -399,6 +412,10 @@ class PhantomCreatorWidget(QGroupBox):
                     self._set_field_strength(phantom.field_strength)
                     self.set_nucleus(phantom.nucleus)
                     self.type_combo.setCurrentText(self.MOUSE_PERFUSION_TYPE)
+                elif isinstance(phantom, HumanHeadPhantom):
+                    self._set_field_strength(phantom.field_strength)
+                    self.set_nucleus(phantom.nucleus)
+                    self.type_combo.setCurrentText(self.HEAD_PHANTOM_TYPE)
                 elif isinstance(phantom, (SpectralPhantom, DynamicSpectralPhantom)):
                     self._set_field_strength(phantom.field_strength)
                     self.set_nucleus(phantom.nucleus)
@@ -533,6 +550,31 @@ class PhantomCreatorWidget(QGroupBox):
         self._update_edit_button()
         self.phantom_created.emit(phantom)
 
+    def _open_head_designer(self, config=None):
+        if config is None:
+            config = HeadPhantomConfig(field_strength_t=self.get_field_strength())
+        dialog = HeadPhantomDesignerDialog(self, config=config)
+        self._retained_head_designer_dialogs.append(dialog)
+        dialog.accepted.connect(
+            lambda selected_dialog=dialog: self._head_designer_accepted(selected_dialog)
+        )
+        dialog.open()
+
+    def _head_designer_accepted(self, dialog):
+        """Install a head phantom produced by the non-blocking editor."""
+        phantom = dialog.get_phantom()
+        if phantom is None:
+            return
+        self.current_phantom = phantom
+        self._set_field_strength(phantom.field_strength)
+        self.set_nucleus(phantom.nucleus)
+        self.type_combo.setCurrentText(self.HEAD_PHANTOM_TYPE)
+        self._update_info()
+        self.save_btn.setEnabled(True)
+        self.save_btn.setVisible(True)
+        self._update_edit_button()
+        self.phantom_created.emit(phantom)
+
     def set_workspace_defaults(self, defaults: WorkspaceDefaults) -> None:
         """Use newly saved defaults for subsequent phantom creation."""
         self.workspace_defaults = defaults
@@ -568,6 +610,9 @@ class PhantomCreatorWidget(QGroupBox):
                 )
             )
             return
+        if isinstance(self.current_phantom, HumanHeadPhantom):
+            self._open_head_designer(config=self.current_phantom.head_config)
+            return
         if not isinstance(
             self.current_phantom, (SpectralPhantom, DynamicSpectralPhantom)
         ):
@@ -590,6 +635,9 @@ class PhantomCreatorWidget(QGroupBox):
         if isinstance(self.current_phantom, MousePerfusionPhantom):
             editable = True
             expected_type = self.MOUSE_PERFUSION_TYPE
+        elif isinstance(self.current_phantom, HumanHeadPhantom):
+            editable = True
+            expected_type = self.HEAD_PHANTOM_TYPE
         elif isinstance(
             self.current_phantom, (SpectralPhantom, DynamicSpectralPhantom)
         ):
