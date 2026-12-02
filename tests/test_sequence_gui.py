@@ -4272,11 +4272,18 @@ def test_phantom_designer_starts_from_default_sphere(qt_application):
         assert dialog.design.shapes
         assert dialog.design.nucleus == phantom_widget.get_nucleus()
         compound = default_compound(dialog.design.nucleus)
+        # A compound without a fixed shift (1H water) sits at the sequence
+        # reference, which follows the user's saved per-nucleus defaults.
+        expected_ppm = (
+            window.sequence_simulation_widget.sequence_reference_ppm.value()
+            if compound.chemical_shift_ppm is None
+            else compound.chemical_shift_ppm
+        )
         positions = [
             dialog.design.spectral_reference_ppm + peak.frequency_ppm
             for peak in dialog.design.shapes[0].peaks
         ]
-        assert positions == pytest.approx([compound.chemical_shift_ppm])
+        assert positions == pytest.approx([expected_ppm])
     finally:
         dialog.reject()
 
