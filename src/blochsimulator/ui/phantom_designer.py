@@ -554,6 +554,14 @@ def load_any_phantom(filename):
                 phantom = Phantom.load(filename)
             except Exception:
                 raise spectral_error
+    from ..head_phantom import HumanHeadPhantom, is_head_phantom
+
+    if (
+        isinstance(phantom, SpectralPhantom)
+        and not isinstance(phantom, DynamicSpectralPhantom)
+        and is_head_phantom(phantom)
+    ):
+        phantom = HumanHeadPhantom.from_spectral_phantom(phantom)
     phantom.name = Path(filename).stem
     return phantom
 

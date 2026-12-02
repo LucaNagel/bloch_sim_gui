@@ -484,10 +484,13 @@ def _categorical_contrasts(phantom, inside) -> list[ObjectContrast]:
         names = dict(getattr(phantom, "tissue_label_names", {}) or {})
         values = np.asarray(labels).astype(np.int64)
         categories = {}
+        label_colors = getattr(phantom, "tissue_label_colors", None)
+        if label_colors is None:
+            label_colors = MOUSE_TISSUE_COLORS
         for label in _labels_by_size(values[inside]):
             color = (
-                MOUSE_TISSUE_COLORS[label]
-                if 0 <= label < len(MOUSE_TISSUE_COLORS)
+                label_colors[label]
+                if 0 <= label < len(label_colors)
                 else CATEGORY_COLORS[label % len(CATEGORY_COLORS)]
             )
             categories[label] = (str(names.get(label, f"Label {label}")), color)

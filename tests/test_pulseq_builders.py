@@ -1449,6 +1449,7 @@ def test_sequence_workspace_builds_and_exports_configurable_fov(tmp_path):
         "PRESS (single voxel)",
         "Inversion Recovery (2D)",
         "Slice-selective FID (spectroscopy)",
+        "RARE / TSE (2D)",
     ]
 
     widget.epi_read_fov_mm.setValue(80.0)

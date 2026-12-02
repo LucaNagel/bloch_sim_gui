@@ -231,6 +231,14 @@ from .inversion_recovery import (
     InversionRecoveryTimingPlan,
     make_pulseq_inversion_recovery,
 )
+from .rare import (
+    RARE_PHASE_ENCODING_ORDERS,
+    RARE_REFOCUSING_PULSE_TYPES,
+    RareTimingPlan,
+    default_rare_effective_echo,
+    make_pulseq_rare,
+    rare_echo_segments,
+)
 from .advanced_bssfp_builders import (
     GAUBATZ_REFERENCE_TITLE,
     GOLDEN_ANGLE_DEG,
@@ -412,6 +420,12 @@ __all__ = [
     "fit_inversion_recovery_t1",
     "inversion_recovery_signal",
     "make_pulseq_inversion_recovery",
+    "RARE_PHASE_ENCODING_ORDERS",
+    "RARE_REFOCUSING_PULSE_TYPES",
+    "RareTimingPlan",
+    "default_rare_effective_echo",
+    "make_pulseq_rare",
+    "rare_echo_segments",
     "slice_acquisition_order",
     "slice_inversion_times",
     "CS_REFERENCE_DOI",

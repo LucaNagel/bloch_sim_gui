@@ -1643,6 +1643,8 @@ class DynamicSpectralPhantom:
         ds = dataset.load()
         if "species" not in ds.sizes or any(dim not in ds.sizes for dim in "xyz"):
             raise ValueError("dynamic phantom dataset requires species, x, y, and z")
+        if "initial_concentration" not in ds:
+            raise ValueError("not a dynamic spectral phantom")
         shape = tuple(int(ds.sizes[dim]) for dim in "xyz")
         fov = tuple(float(value) for value in np.asarray(ds.attrs["fov_m"]).ravel())
         affine = np.asarray(ds.attrs["affine_ijk_to_xyz_m"], dtype=float).reshape(4, 4)

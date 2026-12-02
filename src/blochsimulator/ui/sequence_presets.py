@@ -36,6 +36,7 @@ SEQUENCE_CONTROL_PREFIXES = (
     "me_bssfp_",
     "press_",
     "radial_me_",
+    "rare_",
     "slice_fid_",
     "slice_selection_",
     "ss_bssfp_",
