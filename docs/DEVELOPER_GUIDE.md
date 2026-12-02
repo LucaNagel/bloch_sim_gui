@@ -424,6 +424,47 @@ Simulation caveats:
   90° excitation profile. The effective voxel is therefore slightly smaller
   than `voxel_size_m`, more so for `block` and low time-bandwidth products.
 
+### RARE / Turbo Spin Echo
+
+`sequence.rare.make_pulseq_rare` builds a multi-slice 2D RARE (TSE/FSE)
+sequence:
+
+- **Echo train:** slice-selective excitation (phase 0°) followed by
+  `echo_train_length` slice-selective refocusing pulses at the CPMG phase
+  of 90° (`RefocusingPhaseDeg`). Refocusing pulse `n` is centred at
+  `(n - 1/2) ESP`, echo `n` at `n ESP` (`EchoTimes`).
+- **Balanced echo intervals:** after every 180° the read prephaser and the
+  phase blip move to the line; a rewinder returns to the k-space centre
+  before the next 180°.
+- **Crushers:** `crusher_cycles_per_slice` cycles across the slice bracket
+  every refocusing pulse; the first crusher is merged with the slice
+  rephaser of the excitation.
+- **Line order:** `rare_echo_segments` splits k-space into ETL contiguous
+  segments. `linear` rotates them so that `effective_echo` (1-based)
+  acquires ky = 0; `centric` starts at the centre and needs
+  `effective_echo == 1`. Every line carries `LIN`, `SLC` and `REP` labels,
+  so the existing Cartesian inference reads one frame per slice and
+  repetition.
+- **Timing:** `timing_only=True` returns a `RareTimingPlan` with the
+  minimum echo spacing and TR. `dummy_shots` plays whole shots without ADC.
+  Spectral-spatial excitation is rejected.
+
+The GUI source is "RARE / TSE (2D)" (`RARE_SOURCE`, export kind `"rare"`,
+`rare_2d.seq`). Its form follows the timing pattern of the other
+generated sources: ESP and TR are raised to their minimums after a short
+settle delay, and a typed 0 means shortest. The GUI defaults to one dummy
+shot: without it, the first shot of each slice starts from full Mz and the
+shot-to-shot modulation gives an N/2 ghost along the phase direction.
+
+Simulation caveat: like PRESS, the crushers act across isochromats. With
+one spin per voxel (ideal spoiler mode) the FIDs of the refocusing pulses
+from voxels at the slice edge survive and appear as phase-direction ghosts.
+The form shows `rare_crusher_notice` in that case (and when fewer than 8
+spins lie along the slice normal); its button switches to gradient spoiling
+with at least `RARE_SLICE_SUBVOXEL_SPINS` (16) spins along that axis. The
+ideal-crusher banner is hidden for RARE. Residual far ghosts with long ETL
+are T2 blurring across the segments, not a simulation artefact.
+
 ### Compressed Sensing
 
 `sequence.compressed_sensing` is a numpy-only module for retrospective CS on

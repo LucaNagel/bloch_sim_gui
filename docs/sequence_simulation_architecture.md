@@ -409,6 +409,16 @@ every frame's TI is recorded in `SliceInversionTimes`.
 `relaxometry.fit_inversion_recovery_t1` fits the reconstructed frame series
 along that axis.
 
+RARE / turbo spin echo (`make_pulseq_rare`) is a segmented Cartesian
+acquisition. Every echo of a train acquires one phase line, labelled with
+`LIN`, `SLC` and `REP`, so each slice and repetition is one Cartesian frame
+whose `phase_indices` are a full permutation in acquisition order. The echo
+intervals are balanced, so the moment validation sees an ordinary Cartesian
+grid. As with PRESS, the crushers around the refocusing pulses only dephase
+the refocusing FIDs across isochromats: ideal mode leaves them visible as
+phase-direction ghosts, gradient-waveform subvoxel spins along the slice
+normal remove them.
+
 Compressed sensing is likewise outside the acquisition models.
 `sequence.compressed_sensing` works on the grids that `reshape_signal`
 produces and uses the same centred FFT convention. Retrospective masks need

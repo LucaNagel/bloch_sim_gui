@@ -124,6 +124,8 @@ from ..sequence import (
     make_pulseq_slice_selection,
     make_pulseq_me_bssfp,
     make_pulseq_press,
+    make_pulseq_rare,
+    RARE_REFOCUSING_PULSE_TYPES,
     make_pulseq_slice_fid,
     make_pulseq_radial_me_bssfp,
     make_pulseq_spectral_selective_bssfp,
@@ -1854,6 +1856,9 @@ class SequenceSimulationWidget(QWidget):
     PRESS_SOURCE = 11
     INVERSION_RECOVERY_SOURCE = 12
     SLICE_FID_SOURCE = 13
+    RARE_SOURCE = 14
+    # Subvoxel spins along the slice normal that resolve the RARE crushers.
+    RARE_SLICE_SUBVOXEL_SPINS = 16
     GENERATED_SOURCES = frozenset(
         (
             *range(EPI_SOURCE, EPSI_MGE_SOURCE + 1),
@@ -1861,6 +1866,7 @@ class SequenceSimulationWidget(QWidget):
             PRESS_SOURCE,
             INVERSION_RECOVERY_SOURCE,
             SLICE_FID_SOURCE,
+            RARE_SOURCE,
         )
     )
     CONFIGURABLE_SOURCES = GENERATED_SOURCES | {INTERNAL_SOURCE}
@@ -1877,6 +1883,7 @@ class SequenceSimulationWidget(QWidget):
         EPSI_MGE_SOURCE: "epsi",
         PRESS_SOURCE: "press",
         INVERSION_RECOVERY_SOURCE: "ir",
+        RARE_SOURCE: "rare",
     }
     # Tooltip endings of the read/phase offset fields, by where the shift is
     # applied.
@@ -2009,6 +2016,12 @@ class SequenceSimulationWidget(QWidget):
         self.ir_timing_settle_timer.setSingleShot(True)
         self.ir_timing_settle_timer.setInterval(600)
         self.ir_timing_settle_timer.timeout.connect(self._settle_ir_timing)
+        self._resolving_rare_timing = False
+        self._rare_timing_notes: list[str] = []
+        self.rare_timing_settle_timer = QTimer(self)
+        self.rare_timing_settle_timer.setSingleShot(True)
+        self.rare_timing_settle_timer.setInterval(600)
+        self.rare_timing_settle_timer.timeout.connect(self._settle_rare_timing)
         self._resolving_epi_timing = False
         self._epi_timing_notes: list[str] = []
         self._last_timing_status = None
@@ -2148,6 +2161,7 @@ class SequenceSimulationWidget(QWidget):
         self._last_valid_epi_bandwidth_khz = self.sampling_bandwidth_khz.value()
         self._last_valid_flash_bandwidth_khz = self.flash_sampling_bandwidth_khz.value()
         self._last_valid_ir_bandwidth_khz = self.ir_sampling_bandwidth_khz.value()
+        self._last_valid_rare_bandwidth_khz = self.rare_sampling_bandwidth_khz.value()
         self._connect_rf_designer(parent)
         self._load_default_sequence()
         # Typing 0 into a field picks the smallest value the sequence allows.
@@ -2374,6 +2388,8 @@ class SequenceSimulationWidget(QWidget):
             (self.flash_phase_fov_mm, y),
             (self.ir_read_fov_mm, x),
             (self.ir_phase_fov_mm, y),
+            (self.rare_read_fov_mm, x),
+            (self.rare_phase_fov_mm, y),
             (self.bssfp_read_fov_mm, x),
             (self.bssfp_phase_fov_mm, y),
             (self.bssfp_partition_fov_mm, z),
@@ -2482,6 +2498,7 @@ class SequenceSimulationWidget(QWidget):
                 "press",
                 "ir",
                 "slice_fid",
+                "rare",
             ):
                 duration_control = getattr(self, f"{prefix}_rf_duration_ms", None)
                 if duration_control is None:
@@ -2513,6 +2530,7 @@ class SequenceSimulationWidget(QWidget):
                 "press",
                 "ir",
                 "slice_fid",
+                "rare",
             )
         ):
             self._request_generated_sequence_refresh()
@@ -2578,6 +2596,7 @@ class SequenceSimulationWidget(QWidget):
             "press",
             "ir",
             "slice_fid",
+            "rare",
         ):
             if hasattr(self, f"{prefix}_rf_pulse_type"):
                 self._update_shared_rf_controls(prefix)
@@ -2700,6 +2719,7 @@ class SequenceSimulationWidget(QWidget):
             "press",
             "ir",
             "slice_fid",
+            "rare",
         ):
             if self._selected_shared_rf_pulse_type(prefix) == "designer":
                 self._update_shared_rf_controls(prefix)
@@ -2787,6 +2807,7 @@ class SequenceSimulationWidget(QWidget):
             "slice_selection": self.slice_selection_thickness_mm,
             "press": self.press_slice_size_mm,
             "ir": self.ir_slice_thickness_mm,
+            "rare": self.rare_slice_thickness_mm,
             "slice_fid": self.slice_fid_thickness_mm,
         }
         return float(controls[prefix].value()) / 1000.0
@@ -2849,6 +2870,7 @@ class SequenceSimulationWidget(QWidget):
             "press",
             "ir",
             "slice_fid",
+            "rare",
         ):
             if hasattr(self, f"{control_prefix}_rf_pulse_type"):
                 self._update_shared_rf_controls(control_prefix)
@@ -2913,6 +2935,7 @@ class SequenceSimulationWidget(QWidget):
             "press",
             "ir",
             "slice_fid",
+            "rare",
         ):
             if hasattr(self, f"{control_prefix}_rf_pulse_type"):
                 self._update_shared_rf_controls(control_prefix)
@@ -3010,6 +3033,7 @@ class SequenceSimulationWidget(QWidget):
             "press",
             "ir",
             "slice_fid",
+            "rare",
         ):
             if hasattr(self, f"{control_prefix}_rf_pulse_type"):
                 self._update_shared_rf_controls(control_prefix)
@@ -3100,6 +3124,7 @@ class SequenceSimulationWidget(QWidget):
                 "PRESS (single voxel)",
                 "Inversion Recovery (2D)",
                 "Slice-selective FID (spectroscopy)",
+                "RARE / TSE (2D)",
             ]
         )
         self.sequence_source.setItemData(
@@ -3252,6 +3277,7 @@ class SequenceSimulationWidget(QWidget):
                     [
                         self.FLASH_SOURCE,
                         self.EPI_SOURCE,
+                        self.RARE_SOURCE,
                         self.INVERSION_RECOVERY_SOURCE,
                     ],
                 ),
@@ -4412,6 +4438,212 @@ class SequenceSimulationWidget(QWidget):
         ir_form.addRow("ADC dwell", self.ir_dwell_info)
         self.ir_group.setVisible(False)
         controls_layout.addWidget(self.ir_group)
+
+        self.rare_group = QGroupBox("RARE / turbo spin echo (2D)")
+        rare_form = _left_aligned_form(self.rare_group)
+        rare_hint = QLabel(
+            "Multi-slice RARE (TSE / FSE): one excitation is followed by a "
+            "train of slice-selective refocusing pulses with CPMG phase, and "
+            "every echo acquires its own phase-encoding line. The phase matrix "
+            "is split into echo-train-length segments; the effective echo "
+            "acquires the k-space centre and sets the effective TE. Crushers "
+            "around every refocusing pulse remove its FID. An echo train "
+            "length of 1 gives a conventional multi-slice spin echo."
+        )
+        rare_hint.setWordWrap(True)
+        self.rare_read_matrix = QSpinBox()
+        self.rare_read_matrix.setRange(2, 512)
+        self.rare_read_matrix.setValue(32)
+        self.rare_phase_matrix = QSpinBox()
+        self.rare_phase_matrix.setRange(1, 512)
+        self.rare_phase_matrix.setValue(32)
+        self.rare_phase_matrix.setToolTip(
+            "Phase-encoding lines; must be a multiple of the echo train length"
+        )
+        self.rare_read_fov_mm = self._parameter_spin(0.1, 10000.0, default_fov_x, " mm")
+        self.rare_phase_fov_mm = self._parameter_spin(
+            0.1, 10000.0, default_fov_y, " mm"
+        )
+        self.rare_read_offset_mm, self.rare_phase_offset_mm = (
+            self._in_plane_offset_spins("rare", self.OFFSET_IN_SEQUENCE)
+        )
+        self.rare_sampling_bandwidth_khz = self._sampling_bandwidth_spin(50.0)
+        self.rare_echo_train_length = QSpinBox()
+        self.rare_echo_train_length.setRange(1, 512)
+        self.rare_echo_train_length.setValue(8)
+        self.rare_echo_train_length.setToolTip(
+            "Echoes (phase-encoding lines) per excitation, the turbo factor. "
+            "The phase matrix must be a multiple of it"
+        )
+        self.rare_echo_spacing_ms = self._parameter_spin(0.01, 10000.0, 10.0, " ms")
+        self.rare_echo_spacing_ms.setToolTip(
+            "Time between successive echoes and refocusing pulses (ESP). "
+            "Type 0 for the shortest"
+        )
+        self.rare_phase_encoding_order = QComboBox()
+        self.rare_phase_encoding_order.addItem("Linear (segmented)", "linear")
+        self.rare_phase_encoding_order.addItem("Centric (centre first)", "centric")
+        self.rare_phase_encoding_order.setToolTip(
+            "Linear keeps the segments in ky order and puts the k-space centre "
+            "on the effective echo. Centric acquires the centre with the "
+            "first echo (shortest effective TE, proton-density weighting) and "
+            "alternates outwards"
+        )
+        self.rare_effective_echo = QSpinBox()
+        self.rare_effective_echo.setRange(1, 8)
+        self.rare_effective_echo.setValue(5)
+        self.rare_effective_echo.setToolTip(
+            "Echo that acquires ky = 0. Its echo time is the effective TE "
+            "that sets the T2 contrast"
+        )
+        self.rare_effective_te_info = QLabel()
+        self.rare_effective_te_info.setWordWrap(True)
+        self.rare_flip_angle_deg = self._parameter_spin(0.1, 360.0, 90.0, "°")
+        self.rare_refocusing_pulse_type = QComboBox()
+        for pulse_type in RARE_REFOCUSING_PULSE_TYPES:
+            self.rare_refocusing_pulse_type.addItem(pulse_type.title(), pulse_type)
+        self.rare_refocusing_flip_angle_deg = self._parameter_spin(
+            1.0, 360.0, 180.0, "°"
+        )
+        self.rare_refocusing_flip_angle_deg.setToolTip(
+            "Refocusing flip angle. Below 180° the CPMG train settles to a "
+            "stable pseudo steady state with lower SAR"
+        )
+        self.rare_refocusing_duration_ms = self._parameter_spin(0.01, 100.0, 2.5, " ms")
+        self.rare_refocusing_tbw = self._parameter_spin(0.5, 100.0, 4.0, "")
+        self.rare_refocusing_apodization = self._parameter_spin(0.0, 1.0, 0.5, "")
+        self.rare_refocusing_apodization.setSingleStep(0.05)
+        self.rare_refocusing_thickness_factor = self._parameter_spin(
+            0.1, 10.0, 1.0, "×"
+        )
+        self.rare_refocusing_thickness_factor.setToolTip(
+            "Refocused slice relative to the excited slice. Above 1 the "
+            "refocusing profile is flat across the excited slice"
+        )
+        self.rare_crusher_cycles_per_slice = self._parameter_spin(
+            0.0, 1000.0, 3.0, " cycles/slice"
+        )
+        self.rare_crusher_cycles_per_slice.setToolTip(
+            "Crusher area on each side of every refocusing pulse; it dephases "
+            "the refocusing FID across the slice. Single isochromats need "
+            "spins spread through the slice to see it"
+        )
+        self.rare_crusher_duration_ms = self._parameter_spin(0.001, 1000.0, 0.8, " ms")
+        self.rare_crusher_notice = QLabel()
+        self.rare_crusher_notice.setWordWrap(True)
+        self.rare_crusher_notice.setStyleSheet("color: #b45309;")
+        self.rare_use_gradient_crushers = QPushButton("Simulate crushers")
+        self.rare_use_gradient_crushers.setToolTip(
+            "Switch to gradient spoiling with "
+            f"{self.RARE_SLICE_SUBVOXEL_SPINS} subvoxel spins along the slice "
+            "normal and remember it in Settings."
+        )
+        self.rare_use_gradient_crushers.clicked.connect(
+            self._use_rare_gradient_crushers
+        )
+        (
+            self.rare_slice_orientation,
+            self.rare_read_gradient_axis,
+            self.rare_phase_gradient_axis,
+            self.rare_slice_gradient_axis,
+        ) = self._two_dimensional_orientation_controls("rare")
+        self.rare_slice_count = QSpinBox()
+        self.rare_slice_count.setRange(1, 128)
+        self.rare_slice_count.setValue(1)
+        self.rare_slice_thickness_mm = self._parameter_spin(0.05, 100.0, 3.0, " mm")
+        self.rare_slice_gap_mm = self._parameter_spin(0.0, 100.0, 1.0, " mm")
+        self.rare_slice_offset_mm = self._parameter_spin(-10000.0, 10000.0, 0.0, " mm")
+        self.rare_slice_order = QComboBox()
+        for label, value in self.SLICE_ORDER_CHOICES:
+            if value != "cyclic":
+                self.rare_slice_order.addItem(label, value)
+        self.rare_repetition_time_ms = self._parameter_spin(
+            0.1, 100_000_000.0, 2000.0, " ms"
+        )
+        self.rare_repetition_time_ms.setToolTip(
+            "Time between excitations of the same slice; the echo trains of "
+            "all slices share it. Type 0 for the shortest"
+        )
+        self.rare_repetitions = QSpinBox()
+        self.rare_repetitions.setRange(1, 10000)
+        self.rare_repetitions.setValue(1)
+        self.rare_dummy_shots = QSpinBox()
+        self.rare_dummy_shots.setRange(0, 1000)
+        self.rare_dummy_shots.setValue(1)
+        self.rare_dummy_shots.setToolTip(
+            "Echo trains of every slice played without ADC before the first "
+            "image. Without them the first shot starts from full Mz and the "
+            "later shots from partially recovered Mz, which ghosts the image "
+            "along the phase direction"
+        )
+        self.rare_spoiler_cycles_per_slice = self._parameter_spin(
+            0.0, 1000.0, 4.0, " cycles/slice"
+        )
+        self.rare_spoiler_cycles_per_voxel = self._parameter_spin(
+            0.0, 1000.0, 0.0, " cycles/voxel"
+        )
+        self.rare_spoiler_duration_ms = self._parameter_spin(0.001, 1000.0, 2.0, " ms")
+        self.rare_timing_info = QLabel()
+        self.rare_timing_info.setWordWrap(True)
+        self.rare_dwell_info = QLabel()
+        rare_form.addRow(rare_hint)
+        _add_form_section(rare_form, "Spatial encoding")
+        rare_form.addRow("Read matrix", self.rare_read_matrix)
+        rare_form.addRow("Phase matrix", self.rare_phase_matrix)
+        rare_form.addRow("Read FOV", self.rare_read_fov_mm)
+        rare_form.addRow("Phase FOV", self.rare_phase_fov_mm)
+        rare_form.addRow("Read offset", self.rare_read_offset_mm)
+        rare_form.addRow("Phase offset", self.rare_phase_offset_mm)
+        rare_form.addRow("Sampling bandwidth", self.rare_sampling_bandwidth_khz)
+        _add_form_section(rare_form, "Echo train")
+        rare_form.addRow("Echo train length", self.rare_echo_train_length)
+        rare_form.addRow("Echo spacing (ESP)", self.rare_echo_spacing_ms)
+        rare_form.addRow("Phase encoding order", self.rare_phase_encoding_order)
+        rare_form.addRow("Effective echo", self.rare_effective_echo)
+        rare_form.addRow("Effective TE", self.rare_effective_te_info)
+        _add_form_section(rare_form, "Excitation pulse")
+        rare_form.addRow("Flip angle", self.rare_flip_angle_deg)
+        self._add_shared_rf_controls(
+            rare_form,
+            "rare",
+            pulse_type="Sinc",
+            duration_ms=2.0,
+            sinc_lobes=3,
+        )
+        _add_form_section(rare_form, "Refocusing pulses")
+        rare_form.addRow("Refocusing pulse", self.rare_refocusing_pulse_type)
+        rare_form.addRow("Refocusing flip angle", self.rare_refocusing_flip_angle_deg)
+        rare_form.addRow("Refocusing duration", self.rare_refocusing_duration_ms)
+        rare_form.addRow("Refocusing TBW", self.rare_refocusing_tbw)
+        rare_form.addRow("Refocusing apodization", self.rare_refocusing_apodization)
+        rare_form.addRow("Refocused slice width", self.rare_refocusing_thickness_factor)
+        rare_form.addRow("Crusher area", self.rare_crusher_cycles_per_slice)
+        rare_form.addRow("Crusher duration", self.rare_crusher_duration_ms)
+        rare_form.addRow(self.rare_crusher_notice)
+        rare_form.addRow("", self.rare_use_gradient_crushers)
+        _add_form_section(rare_form, "Slice selection")
+        rare_form.addRow("Plane preset", self.rare_slice_orientation)
+        rare_form.addRow("Read gradient direction", self.rare_read_gradient_axis)
+        rare_form.addRow("Phase gradient direction", self.rare_phase_gradient_axis)
+        rare_form.addRow("Slice gradient direction", self.rare_slice_gradient_axis)
+        rare_form.addRow("Slices", self.rare_slice_count)
+        rare_form.addRow("Slice thickness", self.rare_slice_thickness_mm)
+        rare_form.addRow("Slice gap", self.rare_slice_gap_mm)
+        rare_form.addRow("Slice package offset", self.rare_slice_offset_mm)
+        rare_form.addRow("Slice order", self.rare_slice_order)
+        _add_form_section(rare_form, "Timing")
+        rare_form.addRow("Repetition time (TR)", self.rare_repetition_time_ms)
+        rare_form.addRow("Repetitions", self.rare_repetitions)
+        rare_form.addRow("Dummy shots", self.rare_dummy_shots)
+        rare_form.addRow("Shortest timing", self.rare_timing_info)
+        _add_form_section(rare_form, "Spoiling")
+        rare_form.addRow("Through-slice spoiler", self.rare_spoiler_cycles_per_slice)
+        rare_form.addRow("In-plane spoiler", self.rare_spoiler_cycles_per_voxel)
+        rare_form.addRow("Spoiler duration", self.rare_spoiler_duration_ms)
+        _add_form_section(rare_form, "Derived sampling")
+        rare_form.addRow("ADC dwell", self.rare_dwell_info)
+        self.rare_group.setVisible(False)
+        controls_layout.addWidget(self.rare_group)
 
         self.bssfp_group = QGroupBox("bSSFP acquisition (3D)")
         bssfp_form = _left_aligned_form(self.bssfp_group)
@@ -6134,6 +6366,50 @@ class SequenceSimulationWidget(QWidget):
             self.ir_slice_gradient_axis,
             self._ir_changed,
         )
+        for widget in (
+            self.rare_read_matrix,
+            self.rare_phase_matrix,
+            self.rare_read_fov_mm,
+            self.rare_phase_fov_mm,
+            self.rare_read_offset_mm,
+            self.rare_phase_offset_mm,
+            self.rare_sampling_bandwidth_khz,
+            self.rare_echo_train_length,
+            self.rare_echo_spacing_ms,
+            self.rare_effective_echo,
+            self.rare_flip_angle_deg,
+            self.rare_refocusing_flip_angle_deg,
+            self.rare_refocusing_duration_ms,
+            self.rare_refocusing_tbw,
+            self.rare_refocusing_apodization,
+            self.rare_refocusing_thickness_factor,
+            self.rare_crusher_cycles_per_slice,
+            self.rare_crusher_duration_ms,
+            self.rare_slice_count,
+            self.rare_slice_thickness_mm,
+            self.rare_slice_gap_mm,
+            self.rare_slice_offset_mm,
+            self.rare_repetition_time_ms,
+            self.rare_repetitions,
+            self.rare_dummy_shots,
+            self.rare_spoiler_cycles_per_slice,
+            self.rare_spoiler_cycles_per_voxel,
+            self.rare_spoiler_duration_ms,
+        ):
+            widget.valueChanged.connect(self._rare_changed)
+        for combo in (
+            self.rare_phase_encoding_order,
+            self.rare_refocusing_pulse_type,
+            self.rare_slice_order,
+        ):
+            combo.currentIndexChanged.connect(self._rare_changed)
+        self._connect_two_dimensional_orientation_controls(
+            self.rare_slice_orientation,
+            self.rare_read_gradient_axis,
+            self.rare_phase_gradient_axis,
+            self.rare_slice_gradient_axis,
+            self._rare_changed,
+        )
         self.csi_use_ernst_angle.toggled.connect(self._csi_changed)
         self.csi_rf_spoiling.toggled.connect(self._csi_changed)
         self.csi_spoil_after_readout.toggled.connect(self._csi_changed)
@@ -6425,6 +6701,7 @@ class SequenceSimulationWidget(QWidget):
             ("slice_selection", self._slice_selection_changed),
             ("press", self._press_changed),
             ("ir", self._ir_changed),
+            ("rare", self._rare_changed),
             ("slice_fid", self._slice_fid_changed),
         ):
             self._connect_shared_rf_controls(prefix, callback)
@@ -9235,6 +9512,7 @@ class SequenceSimulationWidget(QWidget):
             self.SLICE_SELECTION_SOURCE: self._load_slice_selection,
             self.PRESS_SOURCE: self._load_press,
             self.INVERSION_RECOVERY_SOURCE: self._load_inversion_recovery,
+            self.RARE_SOURCE: self._load_rare,
             self.SLICE_FID_SOURCE: self._load_slice_fid,
             1: self._load_cartesian_epi,
             2: self._load_csi,
@@ -9875,6 +10153,9 @@ class SequenceSimulationWidget(QWidget):
         ir_selected = source_index == self.INVERSION_RECOVERY_SOURCE
         self.ir_group.setVisible(ir_selected)
         self.ir_group.setEnabled(ir_selected)
+        rare_selected = source_index == self.RARE_SOURCE
+        self.rare_group.setVisible(rare_selected)
+        self.rare_group.setEnabled(rare_selected)
         slice_fid_selected = source_index == self.SLICE_FID_SOURCE
         self.slice_fid_group.setVisible(slice_fid_selected)
         self.slice_fid_group.setEnabled(slice_fid_selected)
@@ -10155,6 +10436,7 @@ class SequenceSimulationWidget(QWidget):
                 make_pulseq_inversion_recovery,
                 self._ir_pulseq_parameters,
             ),
+            self.RARE_SOURCE: (make_pulseq_rare, self._rare_pulseq_parameters),
             self.SLICE_FID_SOURCE: (
                 make_pulseq_slice_fid,
                 self._slice_fid_pulseq_parameters,
@@ -10168,8 +10450,8 @@ class SequenceSimulationWidget(QWidget):
     def _timing_minimums_ms(self):
         """Shortest feasible value of each timing field, or None.
 
-        Only FLASH, Cartesian EPI, EPSI / MGE, PRESS and inversion recovery
-        have timing-only plans; the limits are rounded up to each field's
+        Only FLASH, Cartesian EPI, EPSI / MGE, PRESS, inversion recovery and
+        RARE have timing-only plans; the limits are rounded up to each field's
         precision.
         """
         source = self.sequence_source.currentIndex()
@@ -10243,6 +10525,12 @@ class SequenceSimulationWidget(QWidget):
                         plan.minimum_readout_repetition_time_s,
                     )
                 )
+        elif source == self.RARE_SOURCE:
+            plan = make_pulseq_rare(**self._rare_pulseq_parameters(), timing_only=True)
+            limits = [
+                (self.rare_echo_spacing_ms, plan.minimum_echo_spacing_s),
+                (self.rare_repetition_time_ms, plan.minimum_repetition_time_s),
+            ]
         else:
             return None
         return {
@@ -10646,6 +10934,121 @@ class SequenceSimulationWidget(QWidget):
         if self.ir_slice_order.currentData() == "cyclic":
             text += " in the first series; each series rotates the slice train"
         self.ir_slice_ti_info.setText(text + ".")
+
+    def _rare_changed(self, *_):
+        rare_selected = self.sequence_source.currentIndex() == self.RARE_SOURCE
+        if rare_selected:
+            self._resolve_rare_timing(protected=self.sender())
+            self.rare_timing_settle_timer.start()
+        self._update_rare_labels()
+        self._update_spoiling_quality()
+        if rare_selected:
+            self._request_generated_sequence_refresh()
+
+    def _settle_rare_timing(self):
+        """Correct the field the user last edited once input has paused."""
+        if self.sequence_source.currentIndex() != self.RARE_SOURCE:
+            return
+        if self._resolve_rare_timing(protected=None, keep_notes=True):
+            self._update_rare_labels()
+            self._request_generated_sequence_refresh()
+
+    def _resolve_rare_timing(self, protected=None, keep_notes=False):
+        """Raise RARE bandwidth, echo spacing and TR to valid values.
+
+        Same policy as FLASH: values below the shortest feasible timing are
+        raised and larger ones are never reduced. Returns whether any control
+        changed.
+        """
+        if self._resolving_rare_timing or self._restoring_session_run:
+            return False
+        self._resolving_rare_timing = True
+        notes: list[str] = []
+        plan = None
+        try:
+            for _ in range(5):
+                try:
+                    plan = make_pulseq_rare(
+                        **self._rare_pulseq_parameters(), timing_only=True
+                    )
+                except Exception as exc:
+                    self._show_timing_status("RARE", "", notes, error=str(exc))
+                    return bool(notes)
+                if not self._apply_rare_timing_plan(plan, protected, notes):
+                    break
+            if notes or not keep_notes:
+                self._rare_timing_notes = notes
+            self._show_timing_status(
+                "RARE",
+                "Shortest possible: " + self._rare_minimum_timing_text(plan) + ".",
+                self._rare_timing_notes,
+            )
+        finally:
+            self._resolving_rare_timing = False
+        return bool(notes)
+
+    def _apply_rare_timing_plan(self, plan, protected, notes):
+        changed = False
+        control = self.rare_sampling_bandwidth_khz
+        if control is not protected:
+            bandwidth_khz = self._ceil_spin_value(
+                plan.sampling_bandwidth_hz / 1000.0, control.decimals()
+            )
+            if abs(control.value() - bandwidth_khz) > 0.5 * 10.0 ** -control.decimals():
+                self._set_timing_control(
+                    control, bandwidth_khz, "Bandwidth", "kHz", notes
+                )
+                changed = True
+        for control, minimum_s, label in (
+            (self.rare_echo_spacing_ms, plan.minimum_echo_spacing_s, "ESP"),
+            (self.rare_repetition_time_ms, plan.minimum_repetition_time_s, "TR"),
+        ):
+            changed |= self._raise_timing_control(
+                control, minimum_s, label, protected, notes
+            )
+        return changed
+
+    @staticmethod
+    def _rare_minimum_timing_text(plan):
+        return (
+            f"ESP {plan.minimum_echo_spacing_s * 1e3:.4g} ms, "
+            f"TR {plan.minimum_repetition_time_s * 1e3:.5g} ms"
+        )
+
+    def _update_rare_labels(self):
+        pulse_type = self.rare_refocusing_pulse_type.currentData()
+        self.rare_refocusing_tbw.setEnabled(pulse_type != "block")
+        self.rare_refocusing_apodization.setEnabled(pulse_type == "sinc")
+        self._update_rare_crusher_notice()
+        etl = self.rare_echo_train_length.value()
+        centric = self.rare_phase_encoding_order.currentData() == "centric"
+        blocked = self.rare_effective_echo.blockSignals(True)
+        self.rare_effective_echo.setMaximum(etl)
+        if centric:
+            self.rare_effective_echo.setValue(1)
+        self.rare_effective_echo.blockSignals(blocked)
+        self.rare_effective_echo.setEnabled(not centric and etl > 1)
+        try:
+            plan = make_pulseq_rare(**self._rare_pulseq_parameters(), timing_only=True)
+        except Exception as exc:
+            self.rare_timing_info.setText(f"Timing cannot be resolved: {exc}")
+            self.rare_effective_te_info.setText("")
+            self.rare_dwell_info.setText("")
+            return
+        self.rare_timing_info.setText(
+            self._rare_minimum_timing_text(plan)
+            + f"; echo train {plan.train_duration_s * 1e3:.4g} ms, "
+            f"{plan.shots} shot{'s' if plan.shots != 1 else ''} per slice"
+        )
+        self.rare_effective_te_info.setText(
+            f"{plan.effective_echo_time_s * 1e3:.4g} ms "
+            f"(echo {plan.effective_echo} of {plan.echo_train_length}, "
+            f"ESP {plan.echo_spacing_s * 1e3:.4g} ms)"
+        )
+        self.rare_dwell_info.setText(
+            f"{plan.dwell_s * 1e6:.6g} µs; actual bandwidth "
+            f"{plan.sampling_bandwidth_hz / 1000.0:.6g} kHz"
+        )
 
     def _flash_changed(self, *_):
         flash_selected = self.sequence_source.currentIndex() == self.FLASH_SOURCE
@@ -11262,6 +11665,31 @@ class SequenceSimulationWidget(QWidget):
             if self.ir_readout.currentData() != "epi":
                 excitation_count *= self.ir_phase_matrix.value()
             name = "Inversion recovery end-of-readout spoiler"
+        elif source_index == self.RARE_SOURCE:
+            role_cycles = (
+                self.rare_spoiler_cycles_per_voxel.value(),
+                self.rare_spoiler_cycles_per_voxel.value(),
+                self.rare_spoiler_cycles_per_slice.value(),
+            )
+            enabled = any(cycles > 0.0 for cycles in role_cycles)
+            role_reference_sizes = (
+                self.rare_read_fov_mm.value()
+                / (1000.0 * self.rare_read_matrix.value()),
+                self.rare_phase_fov_mm.value()
+                / (1000.0 * self.rare_phase_matrix.value()),
+                self.rare_slice_thickness_mm.value() / 1000.0,
+            )
+            shots = max(
+                1,
+                self.rare_phase_matrix.value()
+                // max(1, self.rare_echo_train_length.value()),
+            )
+            excitation_count = (
+                self.rare_slice_count.value()
+                * shots
+                * (self.rare_repetitions.value() + self.rare_dummy_shots.value())
+            )
+            name = "RARE end-of-echo-train spoiler"
         else:
             raise ValueError("Source has no two-dimensional spoiler configuration")
 
@@ -11827,6 +12255,7 @@ class SequenceSimulationWidget(QWidget):
             self.CSI_SOURCE,
             self.EPSI_MGE_SOURCE,
             self.INVERSION_RECOVERY_SOURCE,
+            self.RARE_SOURCE,
         }:
             self._set_configured_spoiling_quality(
                 self._two_dimensional_spoiler_spec(source_index)
@@ -11890,6 +12319,8 @@ class SequenceSimulationWidget(QWidget):
         banner.setVisible(
             self.spoiler_mode == "gradient"
             and source.currentIndex() in self.GENERATED_SOURCES
+            # RARE needs the gradient crushers around its refocusing pulses.
+            and source.currentIndex() != self.RARE_SOURCE
             and not self._ideal_crusher_reminder_dismissed
         )
 
@@ -11901,6 +12332,66 @@ class SequenceSimulationWidget(QWidget):
         self.set_spoiler_configuration(
             "ideal", (1, 1, 1), self.subvoxel_sampling_method
         )
+
+    def _rare_slice_axis_index(self):
+        frame = self._two_dimensional_encoding_frame(self.RARE_SOURCE)
+        axis, _ = frame.axis_and_sign("partition")
+        return "xyz".index(axis)
+
+    def _update_rare_crusher_notice(self):
+        """Explain when the RARE crushers cannot act on the simulated spins."""
+        if not hasattr(self, "rare_crusher_notice"):
+            return
+        crushers = self.rare_crusher_cycles_per_slice.value() > 0.0
+        try:
+            slice_spins = int(self.subvoxel_spin_counts[self._rare_slice_axis_index()])
+        except Exception:
+            slice_spins = 1
+        if self.spoiler_mode != "gradient":
+            text = (
+                "Ideal spoiler mode simulates one spin per voxel, so the "
+                "crushers cannot remove the refocusing-pulse FIDs and "
+                "unwanted echo pathways. Voxels at the slice edges then cause "
+                "ghosts along the phase direction. Simulate the crushers for "
+                "realistic RARE images."
+            )
+        elif slice_spins < 8:
+            text = (
+                f"Only {slice_spins} subvoxel spin"
+                f"{'s' if slice_spins != 1 else ''} along the slice normal; "
+                "the crushers need about 8 or more to dephase the unwanted "
+                "echo pathways."
+            )
+        else:
+            text = ""
+        show = bool(text) and crushers
+        self.rare_crusher_notice.setText(text)
+        self.rare_crusher_notice.setVisible(show)
+        self.rare_use_gradient_crushers.setVisible(show)
+
+    def _use_rare_gradient_crushers(self):
+        """Switch to gradient spoiling with spins along the RARE slice normal."""
+        counts = (
+            list(self.subvoxel_spin_counts)
+            if self.spoiler_mode == "gradient"
+            else [1, 1, 1]
+        )
+        axis_index = self._rare_slice_axis_index()
+        counts[axis_index] = max(
+            int(counts[axis_index]), self.RARE_SLICE_SUBVOXEL_SPINS
+        )
+        if self.app_settings is not None:
+            self.app_settings.setValue("sequence/spoiler_mode", "gradient")
+            for axis, count in zip("xyz", counts):
+                self.app_settings.setValue(
+                    f"sequence/subvoxel_spins_{axis}", int(count)
+                )
+            self.app_settings.setValue("sequence/subvoxel_auto_adjust", False)
+            self.app_settings.sync()
+        self.set_spoiler_configuration(
+            "gradient", tuple(counts), self.subvoxel_sampling_method, auto_adjust=False
+        )
+        self._update_rare_crusher_notice()
 
     def _dismiss_ideal_crusher_reminder(self):
         self._ideal_crusher_reminder_dismissed = True
@@ -12010,6 +12501,7 @@ class SequenceSimulationWidget(QWidget):
             "press",
             "ir",
             "slice_fid",
+            "rare",
         ):
             if not hasattr(self, f"{prefix}_rf_pulse_type"):
                 continue
@@ -12375,6 +12867,12 @@ class SequenceSimulationWidget(QWidget):
             self.ir_phase_fov_mm.value() / 1000.0,
         )
 
+    def _rare_fov_m(self):
+        return (
+            self.rare_read_fov_mm.value() / 1000.0,
+            self.rare_phase_fov_mm.value() / 1000.0,
+        )
+
     def _two_dimensional_encoding_frame(self, source_index=None):
         source_index = (
             self.sequence_source.currentIndex()
@@ -12401,6 +12899,10 @@ class SequenceSimulationWidget(QWidget):
             self.INVERSION_RECOVERY_SOURCE: (
                 self.ir_read_gradient_axis,
                 self.ir_phase_gradient_axis,
+            ),
+            self.RARE_SOURCE: (
+                self.rare_read_gradient_axis,
+                self.rare_phase_gradient_axis,
             ),
         }
         read_phase = controls.get(source_index)
@@ -12491,6 +12993,16 @@ class SequenceSimulationWidget(QWidget):
                 )
                 / 1000.0,
             )
+        if source_index == self.RARE_SOURCE:
+            return (
+                *self._rare_fov_m(),
+                (
+                    self.rare_slice_thickness_mm.value() * self.rare_slice_count.value()
+                    + self.rare_slice_gap_mm.value()
+                    * max(0, self.rare_slice_count.value() - 1)
+                )
+                / 1000.0,
+            )
         return None
 
     def _confirm_generated_sequence_fov(self):
@@ -12520,6 +13032,7 @@ class SequenceSimulationWidget(QWidget):
             self.FLASH_SOURCE,
             self.EPSI_MGE_SOURCE,
             self.INVERSION_RECOVERY_SOURCE,
+            self.RARE_SOURCE,
         }:
             frame = self._two_dimensional_encoding_frame(source_index)
             scanner_extents = np.zeros(3, dtype=float)
@@ -12732,6 +13245,14 @@ class SequenceSimulationWidget(QWidget):
                 {
                     **self._slice_package_parameters("ir"),
                     **self._in_plane_offset_parameters("ir"),
+                },
+            ),
+            self.RARE_SOURCE: (
+                self._rare_fov_m(),
+                (self.rare_read_matrix, self.rare_phase_matrix),
+                {
+                    **self._slice_package_parameters("rare"),
+                    **self._in_plane_offset_parameters("rare"),
                 },
             ),
             # CSI excites a single slice.
@@ -12985,6 +13506,47 @@ class SequenceSimulationWidget(QWidget):
             )
         parameters.update(self._shared_rf_parameters("ir"))
         parameters.update(self._inversion_parameters("ir"))
+        return parameters
+
+    def _rare_pulseq_parameters(self):
+        parameters = {
+            **self._sequence_geometry_parameters(self.RARE_SOURCE),
+            "sampling_bandwidth_hz": (
+                self.rare_sampling_bandwidth_khz.value() * 1000.0
+            ),
+            "echo_train_length": self.rare_echo_train_length.value(),
+            "echo_spacing_s": self.rare_echo_spacing_ms.value() / 1000.0,
+            "phase_encoding_order": self.rare_phase_encoding_order.currentData(),
+            "effective_echo": (
+                1
+                if self.rare_phase_encoding_order.currentData() == "centric"
+                else min(
+                    self.rare_effective_echo.value(),
+                    self.rare_echo_train_length.value(),
+                )
+            ),
+            "repetition_time_s": self.rare_repetition_time_ms.value() / 1000.0,
+            "repetitions": self.rare_repetitions.value(),
+            "dummy_shots": self.rare_dummy_shots.value(),
+            "flip_angle_deg": self.rare_flip_angle_deg.value(),
+            "refocusing_flip_angle_deg": (self.rare_refocusing_flip_angle_deg.value()),
+            "refocusing_pulse_type": self.rare_refocusing_pulse_type.currentData(),
+            "refocusing_duration_s": self.rare_refocusing_duration_ms.value() / 1000.0,
+            "refocusing_time_bandwidth_product": self.rare_refocusing_tbw.value(),
+            "refocusing_apodization": self.rare_refocusing_apodization.value(),
+            "refocusing_thickness_factor": (
+                self.rare_refocusing_thickness_factor.value()
+            ),
+            "crusher_cycles_per_slice": self.rare_crusher_cycles_per_slice.value(),
+            "crusher_duration_s": self.rare_crusher_duration_ms.value() / 1000.0,
+            "slice_order": self.rare_slice_order.currentData(),
+            "spoiler_cycles_per_slice": self.rare_spoiler_cycles_per_slice.value(),
+            "spoiler_cycles_per_voxel": self.rare_spoiler_cycles_per_voxel.value(),
+            "spoiler_duration_s": self.rare_spoiler_duration_ms.value() / 1000.0,
+            "nucleus": self.nucleus.currentText(),
+            "scanner_parameters": self.scanner_parameters.to_dict(),
+        }
+        parameters.update(self._shared_rf_parameters("rare"))
         return parameters
 
     def _ir_repetition_count(self):
@@ -13295,6 +13857,8 @@ class SequenceSimulationWidget(QWidget):
                 self._ir_pulseq_parameters(),
                 f"ir_{self.ir_readout.currentData()}_2d.seq",
             )
+        if source_index == self.RARE_SOURCE:
+            return "rare", self._rare_pulseq_parameters(), "rare_2d.seq"
         raise ValueError("Select a generated sequence")
 
     def _slice_selection_changed(self, *_):
@@ -13521,6 +14085,38 @@ class SequenceSimulationWidget(QWidget):
             self._restore_sampling_bandwidth_after_failure(
                 self.ir_sampling_bandwidth_khz,
                 self._last_valid_ir_bandwidth_khz,
+                exc,
+            )
+            return False
+
+    def _load_rare(self):
+        try:
+            self._resolve_rare_timing(keep_notes=True)
+            self._update_rare_labels()
+            sequence = yield from self._build_generated_pulseq(
+                make_pulseq_rare, self._rare_pulseq_parameters(), "internal-rare-2d"
+            )
+            self._sync_sampling_bandwidth_control(
+                self.rare_sampling_bandwidth_khz, sequence
+            )
+            self._last_valid_rare_bandwidth_khz = (
+                self.rare_sampling_bandwidth_khz.value()
+            )
+            self._update_rare_labels()
+            return True
+        except Exception as exc:
+            self._generated_pulseq_sequence = None
+            self.program = None
+            self._acquisition_compiled = None
+            self.acquisition = None
+            self.acquisition_frames = None
+            self.acquisition_volumes = None
+            self.spiral_acquisition = None
+            self.spectroscopic_acquisition = None
+            self._generation_error = f"Invalid RARE sequence: {exc}"
+            self._restore_sampling_bandwidth_after_failure(
+                self.rare_sampling_bandwidth_khz,
+                self._last_valid_rare_bandwidth_khz,
                 exc,
             )
             return False
@@ -14207,6 +14803,7 @@ class SequenceSimulationWidget(QWidget):
             "press": make_pulseq_press,
             "slice_fid": make_pulseq_slice_fid,
             "inversion_recovery": make_pulseq_inversion_recovery,
+            "rare": make_pulseq_rare,
             "bssfp_3d": make_pulseq_bssfp,
             "spectral_bssfp_3d": make_pulseq_spectral_selective_bssfp,
             "me_bssfp_3d": make_pulseq_me_bssfp,
@@ -17471,6 +18068,7 @@ class SequenceSimulationWidget(QWidget):
             self.spoiling_auto_adjust.setChecked(bool(auto_adjust))
             self.spoiling_auto_adjust.blockSignals(previous)
         self._update_spoiling_quality_visibility()
+        self._update_rare_crusher_notice()
         self.spoiler_mode_changed.emit(mode)
         auto_changed = self._apply_flash_auto_spoilers()
         self._update_flash_spoiler_info()
@@ -17515,6 +18113,7 @@ class SequenceSimulationWidget(QWidget):
             "press",
             "ir",
             "slice_fid",
+            "rare",
         ):
             if hasattr(self, f"{prefix}_rf_pulse_type"):
                 self._update_shared_rf_controls(prefix)
@@ -18394,6 +18993,7 @@ class SequenceSimulationWidget(QWidget):
             self._update_me_bssfp_labels,
             self._update_press_labels,
             self._update_ir_labels,
+            self._update_rare_labels,
             self._update_slice_fid_labels,
         ):
             update()
