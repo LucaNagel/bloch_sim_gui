@@ -1,0 +1,7 @@
+/* Landing page animation: full content width, rounded like the cards. */
+img.hero {
+  width: 100%;
+  border-radius: 0.5rem;
+  margin: 1rem 0 1.5rem;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.15);
+}

@@ -210,5 +210,5 @@ following design references:
   Magnetic Resonance* 194(1), 121-127 (2008).
   [doi:10.1016/j.jmr.2008.06.010](https://doi.org/10.1016/j.jmr.2008.06.010)
 
-See [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) for license and source
+See [THIRD_PARTY_NOTICES.md](https://github.com/LucaNagel/bloch_sim_gui/blob/main/THIRD_PARTY_NOTICES.md) for license and source
 provenance details.
