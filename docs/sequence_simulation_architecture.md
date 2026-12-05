@@ -4,9 +4,9 @@ This document is the stable technical reference for the spatially resolved
 sequence simulator.  Update it whenever a unit, sign, timing, or public API
 decision changes.
 
-See [sequence_simulation_plan.md](sequence_simulation_plan.md) for the original
+See [sequence_simulation_plan.md](https://github.com/LucaNagel/bloch_sim_gui/blob/main/docs/sequence_simulation_plan.md) for the original
 detailed implementation plan and
-[sequence_simulation_roadmap.md](sequence_simulation_roadmap.md) for current
+[sequence_simulation_roadmap.md](https://github.com/LucaNagel/bloch_sim_gui/blob/main/docs/sequence_simulation_roadmap.md) for current
 status and next actions.
 
 ## Canonical units and signs
@@ -1034,7 +1034,7 @@ with OpenMP across spin tiles; models it does not cover run on NumPy.  ADC
 sums are reduced over fixed work blocks, so results do not depend on the
 thread count.  Detailed kernel behavior, limits, and representative measurements are
 recorded in
-[dynamic_simulation_performance.md](dynamic_simulation_performance.md).
+[dynamic_simulation_performance.md](https://github.com/LucaNagel/bloch_sim_gui/blob/main/docs/dynamic_simulation_performance.md).
 
 ## Compatibility
 

@@ -1005,7 +1005,7 @@ python -m benchmarks.benchmark_phantom_oversampling --repeats 3
 
 Both write CSV/JSON records to a timestamped directory below
 `exports/benchmarks/` (or `--output-dir`); see
-[`benchmarks/README.rst`](../benchmarks/README.rst) for all options and
+[`benchmarks/README.rst`](https://github.com/LucaNagel/bloch_sim_gui/blob/main/benchmarks/README.rst) for all options and
 metric definitions.
 
 ### Mouse Perfusion: Current Transport Semantics

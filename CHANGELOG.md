@@ -778,7 +778,7 @@ The project follows [Semantic Versioning](https://semver.org/).
   durations and matrix sizes.
 - Adaptive Free Mode integration retains the existing proton-based kernel
   convention. It does not correct non-proton nucleus scaling in that legacy
-  path; see [AHP/AFP validation and limitations](docs/free_mode_ahp_performance.md).
+  path; see [AHP/AFP validation and limitations](https://github.com/LucaNagel/bloch_sim_gui/blob/main/docs/free_mode_ahp_performance.md).
 
 ## [2.8.0] - 2026-09-30
 

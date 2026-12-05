@@ -113,3 +113,9 @@ test_sweep_data.npz
 sequences/scripts/SS_bSSFP_sequence.py
 docs/_static/media/input.mov
 docs/dynamic_metal_precision_results_apple_m3.json
+
+# Documentation pages (Sphinx/MyST) and build products
+!docs/index.md
+!docs/*/*.md
+docs/tutorials/notebooks/
+docs/api/generated/
