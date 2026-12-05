@@ -19,7 +19,7 @@ source venv_test_pypi/bin/activate
 ```
 
 **Windows (Command Prompt):**
-```cmd
+```bat
 venv_test_pypi\Scripts\activate.bat
 ```
 

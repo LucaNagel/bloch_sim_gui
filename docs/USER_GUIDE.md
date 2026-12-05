@@ -30,7 +30,7 @@ blochsimulator-gui
 
 In a notebook, use `%pip install blochsimulator`. Standalone apps for macOS and
 Windows and the macOS first-launch workaround are described in the
-[README](../README.md).
+[README](https://github.com/LucaNagel/bloch_sim_gui/blob/main/README.md).
 
 From a local Jupyter notebook, `!blochsimulator-gui` starts the GUI (not on
 remote servers or Colab).
@@ -511,7 +511,7 @@ project = load_project("simulation.blochproj")
 phantom, result = project["phantom"], project["sequence_result"]
 ```
 
-More examples are in the [README](../README.md#python-api),
+More examples are in the [README](https://github.com/LucaNagel/bloch_sim_gui/blob/main/README.md#python-api),
 in `examples/` and `tutorials/`, and in every exported notebook. Compressed
 sensing (masks and reconstruction) is available as
 `blochsimulator.sequence.compressed_sensing`; see the
