@@ -1,9 +1,17 @@
 # Bloch Equation Simulator for Python
 
+[![PyPI](https://img.shields.io/pypi/v/blochsimulator)](https://pypi.org/project/blochsimulator/)
+[![Documentation](https://readthedocs.org/projects/blochsimulator/badge/?version=latest)](https://blochsimulator.readthedocs.io/en/latest/)
+[![Tests](https://github.com/LucaNagel/bloch_sim_gui/actions/workflows/tests.yml/badge.svg)](https://github.com/LucaNagel/bloch_sim_gui/actions/workflows/tests.yml)
+[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue)](https://github.com/LucaNagel/bloch_sim_gui/blob/main/LICENSE)
+
 A fast Bloch equation simulator with a C core, Python API and interactive GUI,
 based on the solver by Brian Hargreaves (Stanford). Use it to explore spin
 physics in **Free Mode**, or to simulate complete [Pulseq](https://github.com/pulseq/pypulseq)
 acquisitions on 3D phantoms in **Sequence Mode**.
+
+**Documentation: [blochsimulator.readthedocs.io](https://blochsimulator.readthedocs.io/en/latest/)** — installation,
+user guide, tutorial notebooks and the API reference.
 
 ## Installation
 
@@ -92,7 +100,7 @@ Exporting simulations results, as well as a jupyter notebook for analysis of seq
   auto-generated Jupyter notebooks; complete projects as `.blochproj` (see
   [Bloch project vs. exported results](#bloch-project-vs-exported-results))
 
-See the **[User Guide](https://github.com/LucaNagel/bloch_sim_gui/blob/main/docs/USER_GUIDE.md)** for how to use these and what to
+See the **[User Guide](https://blochsimulator.readthedocs.io/en/latest/USER_GUIDE.html)** for how to use these and what to
 watch out for.
 
 ## Bloch project vs. exported results
@@ -160,6 +168,10 @@ result_at_15 = runs[15.0]  # e.g. the run with flip angle 15°
 ```
 
 ## Python API
+
+The [API reference](https://blochsimulator.readthedocs.io/en/latest/api/index.html) lists all classes and functions;
+[First simulation in Python](https://blochsimulator.readthedocs.io/en/latest/getting_started/first_simulation_python.html)
+shows a worked example with plots.
 
 Exported notebooks reproduce any GUI simulation; see the
 [spin-echo reproduction](examples/spin_echo_reproduction.ipynb) and
