@@ -50,6 +50,10 @@ from PyQt5.QtWidgets import (
     QSpinBox,
     QStackedWidget,
     QSplitter,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionComboBox,
+    QStylePainter,
     QTabWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -290,6 +294,60 @@ _SPIN_GRID_METHOD_LABELS = {
     "midpoint": "regular midpoint",
     "stratified": "jittered stratified",
 }
+
+
+class _DisplayTextDelegate(QStyledItemDelegate):
+    """Popup delegate that shows a combo's display overrides."""
+
+    def __init__(self, combo):
+        super().__init__(combo)
+        self._combo = combo
+
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+        override = self._combo.display_text(index.data())
+        if override is not None:
+            option.text = override
+
+
+class _RfPulseTypeComboBox(QComboBox):
+    """Combo box whose items can be shown under a different visible label.
+
+    ``currentText()`` keeps returning the stable item text that presets and
+    builders rely on; only the painted label changes.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._display_overrides = {}
+        self.setItemDelegate(_DisplayTextDelegate(self))
+
+    def display_text(self, item_text):
+        return self._display_overrides.get(item_text)
+
+    def set_display_text(self, item_text, display_text=None):
+        if display_text is None:
+            self._display_overrides.pop(item_text, None)
+        else:
+            self._display_overrides[item_text] = str(display_text)
+        self.updateGeometry()
+        self.update()
+
+    def displayed_text(self):
+        override = self.display_text(self.currentText())
+        return self.currentText() if override is None else override
+
+    def paintEvent(self, event):
+        override = self.display_text(self.currentText())
+        if override is None:
+            super().paintEvent(event)
+            return
+        painter = QStylePainter(self)
+        option = QStyleOptionComboBox()
+        self.initStyleOption(option)
+        option.currentText = override
+        painter.drawComplexControl(QStyle.CC_ComboBox, option)
+        painter.drawControl(QStyle.CE_ComboBoxLabel, option)
 
 
 def _left_aligned_form(parent=None):
@@ -2482,8 +2540,10 @@ class SequenceSimulationWidget(QWidget):
                 "name": str(state.get("pulse_type", "custom")),
                 "frequency_offset_hz": float(state.get("freq_offset", 0.0)),
                 "time_bandwidth_product": time_bandwidth_product,
+                "loaded_file": state.get("loaded_file"),
             }
             self._rf_designer_pulse_error = ""
+            self._update_rf_designer_item_labels()
             for prefix in (
                 "fid",
                 "epi",
@@ -2725,6 +2785,31 @@ class SequenceSimulationWidget(QWidget):
                 self._update_shared_rf_controls(prefix)
         return True
 
+    def _update_rf_designer_item_labels(self):
+        """Show a loaded file name instead of "RF Pulse Designer"."""
+        data = self._rf_designer_pulse_data or {}
+        loaded_file = data.get("loaded_file")
+        label = f"Loaded: {loaded_file}" if loaded_file else None
+        for prefix in (
+            "fid",
+            "epi",
+            "epsi",
+            "csi",
+            "flash",
+            "bssfp",
+            "ss_bssfp",
+            "radial_me",
+            "me_bssfp",
+            "slice_selection",
+            "press",
+            "ir",
+            "slice_fid",
+            "rare",
+        ):
+            combo = getattr(self, f"{prefix}_rf_pulse_type", None)
+            if isinstance(combo, _RfPulseTypeComboBox):
+                combo.set_display_text("RF Pulse Designer", label)
+
     def _load_sequence_rf_pulse(self, prefix):
         """Load a Free-Mode-compatible RF file directly from Sequence Mode."""
         filename, _ = QFileDialog.getOpenFileName(
@@ -2776,6 +2861,7 @@ class SequenceSimulationWidget(QWidget):
                     "pulse_type": path.name,
                     "freq_offset": 0.0,
                     "time_bandwidth_product": bandwidth_factor,
+                    "loaded_file": path.name,
                 },
                 reload_sequence=False,
             )
@@ -7530,10 +7616,17 @@ class SequenceSimulationWidget(QWidget):
         label_prefix="RF",
     ):
         """Create the common RF field set used by every generated sequence."""
-        pulse_type_control = QComboBox()
+        pulse_type_control = _RfPulseTypeComboBox()
         pulse_type_control.setObjectName(f"{prefix}_rf_pulse_type")
         pulse_type_control.addItems(RF_PULSE_TYPE_LABELS)
         pulse_type_control.addItem("Load RF pulse…")
+        loaded_file = (getattr(self, "_rf_designer_pulse_data", None) or {}).get(
+            "loaded_file"
+        )
+        if loaded_file:
+            pulse_type_control.set_display_text(
+                "RF Pulse Designer", f"Loaded: {loaded_file}"
+            )
         pulse_type_control.setCurrentText(pulse_type)
         pulse_type_control.setProperty("selected_rf_pulse_type", pulse_type)
         pulse_type_control.setToolTip(

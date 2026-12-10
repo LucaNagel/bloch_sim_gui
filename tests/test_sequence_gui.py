@@ -2439,6 +2439,12 @@ def test_sequence_mode_loads_a_free_mode_rf_pulse_file(monkeypatch):
     )
 
     widget.bssfp_rf_pulse_type.setCurrentText("Load RF pulse…")
+    loaded_label = f"Loaded: {pulse_path.name}"
+    assert widget.bssfp_rf_pulse_type.currentText() == "RF Pulse Designer"
+    assert widget.bssfp_rf_pulse_type.displayed_text() == loaded_label
+    assert widget.flash_rf_pulse_type.display_text("RF Pulse Designer") == (
+        loaded_label
+    )
     parameter_factories = {
         "epi": widget._epi_pulseq_parameters,
         "csi": widget._csi_pulseq_parameters,
@@ -2461,6 +2467,14 @@ def test_sequence_mode_loads_a_free_mode_rf_pulse_file(monkeypatch):
         assert parameters[f"{key_prefix}rf_custom_flip_angle_deg"] == pytest.approx(
             90.0
         )
+
+    # A waveform from the Free Mode designer restores the designer label.
+    widget.set_rf_designer_pulse(
+        (np.full(10, 0.01, dtype=complex), np.arange(10) * 10e-6),
+        {"duration": 0.1, "flip_angle": 10.0, "pulse_type": "Block"},
+        reload_sequence=False,
+    )
+    assert widget.bssfp_rf_pulse_type.displayed_text() == "RF Pulse Designer"
 
     widget.close()
     widget.deleteLater()
