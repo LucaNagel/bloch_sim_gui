@@ -18,6 +18,7 @@ from blochsimulator.mouse_phantom import (
     Z_OMPD_C5_POOL,
     MousePerfusionConfig,
     MousePerfusionPhantom,
+    default_renal_excretion_s_inv,
     reference_mouse_vascular_graph,
 )
 from blochsimulator.phantom_polarization import rebase_phantom_polarization
@@ -322,7 +323,8 @@ def test_injected_concentration_and_organ_curves_follow_delayed_bolus():
 
 
 def test_renal_excretion_moves_injected_dose_from_kidneys_to_bladder():
-    config = MousePerfusionConfig(shape=(24, 16, 48))
+    # A filtration marker's excretion rate; pyruvate's default is far lower.
+    config = MousePerfusionConfig(shape=(24, 16, 48), renal_excretion_s_inv=0.12)
     phantom = config.build()
     labels = phantom.anatomy_labels
     bladder = labels == 12
@@ -372,6 +374,54 @@ def test_renal_excretion_can_be_disabled_and_legacy_configs_keep_it_off():
     assert MousePerfusionConfig.from_dict(legacy).renal_excretion_s_inv == 0.0
     with pytest.raises(ValueError, match="renal excretion"):
         MousePerfusionConfig(ureter_transit_s=-1.0).validate()
+
+
+def test_renal_excretion_default_follows_the_injected_compound():
+    # Pyruvate and lactate are reabsorbed in the proximal tubule, so only a
+    # few percent of the filtered load reaches the urine; filtration markers
+    # such as Z-OMPD are excreted completely.
+    filtration = default_renal_excretion_s_inv("z_ompd")
+    assert filtration == pytest.approx(0.12)
+    for compound in ("pyruvate", "lactate"):
+        rate = default_renal_excretion_s_inv(compound)
+        assert rate == pytest.approx(0.02 * filtration)
+        assert MousePerfusionConfig(
+            injection_compound=compound
+        ).renal_excretion_s_inv == pytest.approx(rate)
+    assert MousePerfusionConfig(
+        injection_compound="z_ompd"
+    ).renal_excretion_s_inv == pytest.approx(filtration)
+    # An explicit rate stays untouched, and a cleared one falls back to the
+    # compound default.
+    assert (
+        MousePerfusionConfig(
+            injection_compound="pyruvate", renal_excretion_s_inv=0.3
+        ).renal_excretion_s_inv
+        == 0.3
+    )
+    config = MousePerfusionConfig(injection_compound="z_ompd")
+    config.renal_excretion_s_inv = None
+    config.validate()
+    assert config.renal_excretion_s_inv == pytest.approx(filtration)
+
+
+def test_hyperpolarized_pyruvate_urine_stays_below_the_kidney_signal():
+    """Reabsorbed pyruvate must not refill the urine late in a dynamic scan."""
+
+    def pelvis_and_kidney_peaks(**overrides):
+        phantom = MousePerfusionConfig(shape=(24, 16, 48), **overrides).build()
+        times = np.linspace(0.0, 60.0, 61)
+        kidney = tuple(np.argwhere(np.isin(phantom.anatomy_labels, (2, 3)))[0])
+        pelvis = tuple(np.argwhere(phantom.anatomy_labels == 15)[0])
+        return (
+            max(phantom.preview_pool_curves_at(pelvis, times)["Pyruvate"]),
+            max(phantom.preview_pool_curves_at(kidney, times)["Pyruvate"]),
+        )
+
+    urine, kidney_peak = pelvis_and_kidney_peaks()
+    filtered, _ = pelvis_and_kidney_peaks(renal_excretion_s_inv=0.12)
+    assert urine < 0.1 * kidney_peak
+    assert urine < 0.05 * filtered
 
 
 def test_renal_pelvis_sits_in_the_kidney_and_legacy_configs_omit_it():
@@ -809,6 +859,30 @@ def test_mouse_type_opens_nonblocking_editor_and_installs_result():
     assert creator.type_combo.currentText() == creator.MOUSE_PERFUSION_TYPE
     assert not creator.edit_btn.isHidden()
     creator.close()
+    app.processEvents()
+
+
+def test_mouse_designer_excretion_follows_the_compound_unless_edited():
+    app = QApplication.instance() or QApplication([])
+    dialog = MousePhantomDesignerDialog(config=MousePerfusionConfig(shape=(24, 16, 48)))
+
+    assert dialog.renal_excretion.value() == pytest.approx(
+        default_renal_excretion_s_inv("pyruvate")
+    )
+    dialog.injection_compound.setCurrentIndex(
+        dialog.injection_compound.findData("z_ompd")
+    )
+    assert dialog.renal_excretion.value() == pytest.approx(
+        default_renal_excretion_s_inv("z_ompd")
+    )
+    # A rate the user typed survives the next compound change.
+    dialog.renal_excretion.setValue(0.05)
+    dialog.injection_compound.setCurrentIndex(
+        dialog.injection_compound.findData("lactate")
+    )
+    assert dialog.renal_excretion.value() == pytest.approx(0.05)
+
+    dialog.close()
     app.processEvents()
 
 

@@ -89,6 +89,27 @@ INJECTION_COMPOUNDS = {
     "contrast_agent": "Generic contrast agent",
     "none": "None (tissue water only)",
 }
+# Glomerular filtration moves kidney compound into the tubules at this rate.
+RENAL_FILTRATION_S_INV = 0.12
+# Share of the filtered compound that stays in the urine. The proximal tubule
+# reabsorbs pyruvate and lactate almost completely (sodium-coupled
+# monocarboxylate transporters SMCT1/2), so their fractional excretion is a
+# few percent at most; filtration markers such as Z-OMPD and contrast agents
+# are not reabsorbed.
+RENAL_FRACTIONAL_EXCRETION = {
+    "pyruvate": 0.02,
+    "lactate": 0.02,
+    "z_ompd": 1.0,
+    "contrast_agent": 1.0,
+    "none": 1.0,
+}
+
+
+def default_renal_excretion_s_inv(compound: str) -> float:
+    """Return the default renal excretion rate of an injected compound."""
+    return RENAL_FILTRATION_S_INV * RENAL_FRACTIONAL_EXCRETION.get(compound, 1.0)
+
+
 # 1H images tissue water, so only an agent that changes its relaxation, or no
 # injection at all, is meaningful there; 13C needs a hyperpolarized compound.
 TISSUE_WATER_COMPOUND_LABELS = {
@@ -300,7 +321,8 @@ class MousePerfusionConfig:
     brain_perfusion_weight: float = 1.0
     vessel_perfusion_weight: float = 8.0
     tissue_clearance_s_inv: float = 0.18
-    renal_excretion_s_inv: float = 0.12
+    # None takes the compound default (default_renal_excretion_s_inv).
+    renal_excretion_s_inv: Optional[float] = None
     renal_tubular_transit_s: float = 45.0
     # Urine collects in the renal pelvis before it drains into the ureter.
     renal_pelvis_enabled: bool = True
@@ -391,6 +413,12 @@ class MousePerfusionConfig:
             and self.injection_compound == "contrast_agent"
         )
 
+    def __post_init__(self) -> None:
+        if self.renal_excretion_s_inv is None:
+            self.renal_excretion_s_inv = default_renal_excretion_s_inv(
+                self.injection_compound
+            )
+
     def validate(self) -> None:
         self.shape = tuple(int(value) for value in self.shape)
         self.fov_m = tuple(float(value) for value in self.fov_m)
@@ -408,6 +436,10 @@ class MousePerfusionConfig:
             raise ValueError(
                 "a mouse without injection needs 1H tissue water; "
                 f"{self.nucleus} needs an injected compound"
+            )
+        if self.renal_excretion_s_inv is None:
+            self.renal_excretion_s_inv = default_renal_excretion_s_inv(
+                self.injection_compound
             )
         self.transverse_decay = str(self.transverse_decay).strip().lower()
         if self.transverse_decay not in TRANSVERSE_DECAY_MODES:

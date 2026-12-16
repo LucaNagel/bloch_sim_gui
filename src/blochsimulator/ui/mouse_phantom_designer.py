@@ -41,6 +41,7 @@ from ..mouse_phantom import (
     MousePerfusionConfig,
     MousePerfusionPhantom,
     build_reference_mouse_anatomy,
+    default_renal_excretion_s_inv,
     injection_compounds,
     uses_tissue_water,
 )
@@ -1101,7 +1102,10 @@ class MousePhantomDesignerDialog(ExplicitAcceptDialog):
             "Rate at which kidney tissue passes injected compound into the "
             "urine, in addition to tissue clearance. 0 disables excretion. "
             "The Bloch solver removes the excreted compound from the kidneys "
-            "and feeds it, T1-relaxed, into the ureters and bladder."
+            "and feeds it, T1-relaxed, into the ureters and bladder. The "
+            "default follows the compound: glomerular filtration of 0.12 s⁻¹ "
+            "for filtration markers, 2 % of that for pyruvate and lactate, "
+            "which the proximal tubule reabsorbs."
         )
         self.renal_tubular_transit = self._float_spin(
             0.0, 10000.0, decimals=2, suffix=" s", step=5.0
@@ -1751,6 +1755,7 @@ class MousePhantomDesignerDialog(ExplicitAcceptDialog):
         self.bolus_alpha.setValue(config.bolus_alpha)
         self.bolus_beta.setValue(config.bolus_beta)
         self.tissue_clearance.setValue(config.tissue_clearance_s_inv)
+        self._excretion_compound = config.injection_compound
         self.renal_excretion.setValue(config.renal_excretion_s_inv)
         self.renal_tubular_transit.setValue(config.renal_tubular_transit_s)
         self.renal_pelvis_enabled.setChecked(config.renal_pelvis_enabled)
@@ -2047,8 +2052,25 @@ class MousePhantomDesignerDialog(ExplicitAcceptDialog):
             )
         )
 
+    def _follow_compound_excretion(self, compound):
+        """Move the excretion rate to a compound's default, if untouched.
+
+        Pyruvate and lactate are reabsorbed in the proximal tubule, filtration
+        markers are not, so the default differs per compound. A rate the user
+        typed stays as it is.
+        """
+        previous = getattr(self, "_excretion_compound", None)
+        self._excretion_compound = compound
+        if previous is None or previous == compound:
+            return
+        if abs(
+            self.renal_excretion.value() - default_renal_excretion_s_inv(previous)
+        ) < 0.5 * 10.0 ** (-self.renal_excretion.decimals()):
+            self.renal_excretion.setValue(default_renal_excretion_s_inv(compound))
+
     def _compound_selection_changed(self, *_):
         key = str(self.injection_compound.currentData())
+        self._follow_compound_excretion(key)
         messages = {
             "pyruvate": (
                 "Pyruvate is delivered to the first dynamic pool. Renal kPL is "
