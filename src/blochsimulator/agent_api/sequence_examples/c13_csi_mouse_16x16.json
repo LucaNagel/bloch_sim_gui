@@ -1,0 +1,26 @@
+{
+  "title": "13C CSI on a mouse at 7 T",
+  "description": "Slice-selective FID-CSI for hyperpolarized [1-13C]pyruvate: 16x16 over 32 mm, 8 mm slice, 2.5 kHz spectral bandwidth (pyruvate to lactate is 12.3 ppm = 925 Hz at 7 T), 10\u00b0 flip, TR 80 ms.",
+  "design": {
+    "schema_version": 1,
+    "sequence": "csi",
+    "nucleus": "C13",
+    "scanner": {},
+    "parameters": {
+      "fov_m": [
+        0.032,
+        0.032
+      ],
+      "matrix": [
+        16,
+        16
+      ],
+      "slice_thickness_m": 0.008,
+      "spectral_bandwidth_hz": 2500,
+      "spectral_points": 128,
+      "flip_angle_deg": 10,
+      "repetition_time_s": 0.08,
+      "echo_time_s": 0.004
+    }
+  }
+}

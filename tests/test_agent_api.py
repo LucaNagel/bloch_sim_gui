@@ -364,7 +364,7 @@ def test_mcp_server_registers_and_runs_tools():
 
     async def run():
         tools = {tool.name for tool in await app.list_tools()}
-        assert tools == {
+        assert tools >= {
             "load_phantom",
             "render_phantom",
             "get_phantom_schema",

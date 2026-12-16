@@ -20,6 +20,7 @@ blochsimulator = [
     "rfpulses/*.exc",
     "rfpulses/bruker/*.exc",
     "agent_api/examples/*.json",
+    "agent_api/sequence_examples/*.json",
 ]
 
 [project]

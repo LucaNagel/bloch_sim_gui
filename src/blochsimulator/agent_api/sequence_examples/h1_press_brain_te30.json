@@ -1,0 +1,21 @@
+{
+  "title": "1H PRESS, 20 mm voxel, TE 30 ms",
+  "description": "Single-voxel PRESS at TE 30 ms, TR 2 s with a 20 mm cube for brain metabolites (NAA, Cr, Cho); 2 kHz bandwidth, 1024 points.",
+  "design": {
+    "schema_version": 1,
+    "sequence": "press",
+    "nucleus": "H1",
+    "scanner": {},
+    "parameters": {
+      "voxel_size_m": [
+        0.02,
+        0.02,
+        0.02
+      ],
+      "echo_time_s": 0.03,
+      "repetition_time_s": 2.0,
+      "spectral_bandwidth_hz": 2000,
+      "spectral_points": 1024
+    }
+  }
+}

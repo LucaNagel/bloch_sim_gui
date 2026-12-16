@@ -1,12 +1,12 @@
-"""MCP server that lets AI assistants look up and check phantom designs.
+"""MCP server that lets AI assistants build and check phantoms and sequences.
 
 Run it with ``blochsim-mcp`` (stdio).  It needs the optional ``mcp`` package:
 ``pip install "blochsimulator[mcp]"``.
 
-Files are only written by ``save_phantom`` and ``render_phantom``, and only
+Files are only written by the ``save_*`` and ``render_*`` tools, and only
 into one directory: ``$BLOCHSIM_MCP_OUTPUT_DIR`` or, without it,
-``./blochsim_phantoms``.  ``load_phantom`` reads phantom files by name from
-that directory or by absolute path.
+``./blochsim_phantoms``.  ``load_phantom`` and ``load_sequence`` read files by
+name from that directory or by absolute path.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from . import catalog
+from . import catalog, sequences
 from .preview import (
     LOADABLE_SUFFIXES,
     load_phantom_object,
@@ -33,7 +33,10 @@ PHANTOM_SUFFIXES = (".npz", ".h5", ".hdf5")
 MAX_SAVE_VOXELS = 8_000_000
 
 INSTRUCTIONS = f"""\
-Bloch Simulator: reference and checks for MRI/MRS phantom designs.
+Bloch Simulator: reference and checks for MRI/MRS phantom and sequence
+designs.
+
+PHANTOMS
 
 A phantom design is a JSON object (schema version {SCHEMA_VERSION}, see the
 get_phantom_schema tool or the blochsim://schema/phantom-design resource):
@@ -54,6 +57,30 @@ save under a new name.
 Pitfalls: peak `frequency_ppm` is RELATIVE to `spectral_reference_ppm`;
 times are seconds; lengths are metres; `size` is the full width as a fraction
 of the FOV; 13C at natural abundance needs `isotope_enrichment` 0.011.
+
+SEQUENCES
+A sequence design names one of the simulator's Pulseq builders and its
+keyword arguments: {{"sequence": "flash", "nucleus": "H1", "scanner": {{...}},
+"parameters": {{...}}}}. Parameter names carry their SI unit (_s seconds,
+_m metres, _hz Hz, _deg degrees).
+
+Workflow:
+1. list_sequences, then get_sequence_schema for the one you need (types,
+   defaults, units, builder documentation).
+2. Start from get_sequence_example or default_sequence; set only the
+   parameters you change.
+3. validate_sequence builds the sequence and runs the Pulseq timing check;
+   fix errors at their `path`, read the warnings (e.g. TE that had to be
+   lengthened) and the summary (realized TE/TR, voxel size, duration,
+   peak gradient and B1).
+4. render_sequence to look at one TR of the diagram.
+5. save_sequence writes a .seq the GUI loads (sequence source
+   "Pulseq .seq file") plus the design next to it.
+
+Pitfalls: the default scanner is a preclinical system (400 mT/m,
+3000 T/m/s); for a clinical scanner set scanner max_grad_mtm ≈ 40 and
+max_slew_tms ≈ 150-200. Pass null for TR to get the shortest possible.
+Simulate a sequence on a phantom in the GUI.
 """
 
 PHANTOM_GUIDE = """\
@@ -80,6 +107,34 @@ Hyperpolarized 13C: set `nucleus` "C13", `initial_polarization` per peak
 
 Size: 64³ voxels are quick; above ~2 million voxels simulations get slow.
 Use `simulation_fov_m` to simulate only part of a large phantom.
+"""
+
+
+SEQUENCE_GUIDE = """\
+# Building a sequence design
+
+Every sequence is one builder function of `blochsimulator.sequence`; the
+design's `parameters` are its keyword arguments, `nucleus` and `scanner`
+are passed separately.  A parameter you leave out keeps the builder default
+(see get_sequence_schema).  Lists stand for tuples: `fov_m` [read, phase]
+for 2D sequences, [x, y, z] for 3D ones.
+
+Choosing a sequence:
+- anatomy, T1/PD: `flash`; T2: `rare`; fast or dynamic: `epi`, `spiral`
+- spectra per voxel: `csi` (phase-encoded FID), `epsi_mge` (echo train)
+- one voxel: `press`; whole slice: `slice_fid`
+- hyperpolarized 13C metabolite imaging: `ss_bssfp`, `me_bssfp`,
+  `radial_me_bssfp`, `epi`
+- T1 mapping: `inversion_recovery` (EPI readout default; with `readout`
+  "gre" or "turboflash" the FLASH parameters apply)
+- slice profile of one pulse: `slice_selection`
+
+Spectral bandwidth must cover every peak: Δppm × γ/2π × B0 (13C at 7 T:
+75 Hz/ppm, so pyruvate to lactate, 12 ppm, is 900 Hz).  Off-resonance
+pulses use `rf_frequency_offset_hz` in Hz.
+
+Timing: the builders lengthen nothing silently except where the summary
+shows it; too-short TE/TR are errors with the minimum in the message.
 """
 
 
@@ -198,6 +253,96 @@ def render_phantom_file(
     return png, info
 
 
+def _bare_name(filename: str, suffix: str) -> str:
+    name = Path(filename).name
+    if name != filename or name in {"", ".", ".."}:
+        raise ValueError("filename must be a bare file name without directories")
+    if not name.lower().endswith(suffix):
+        raise ValueError(f"filename must end in {suffix}")
+    return name
+
+
+def save_sequence_file(
+    design: Dict[str, Any], filename: str, overwrite: bool = False
+) -> Dict[str, Any]:
+    """Validate and write ``design`` as ``.seq`` plus design into the output dir."""
+    name = _bare_name(filename, ".seq")
+    report = sequences.validate_sequence_design(design)
+    if not report["valid"]:
+        return {"saved": False, **report}
+    directory = output_directory()
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / name
+    if path.exists() and not overwrite:
+        raise ValueError(f"{path} exists; pass overwrite=true to replace it")
+    design_path = sequences.write_sequence_files(design, path)
+    return {
+        "saved": True,
+        "path": str(path),
+        "design_path": str(design_path),
+        "how_to_open": 'GUI: sequence source "Pulseq .seq file" → Load Pulseq '
+        ".seq file…; Python: blochsimulator.sequence.pulseq.load_pulseq(path)",
+        "warnings": report["warnings"],
+        "summary": report["summary"],
+    }
+
+
+def resolve_sequence_path(path: str) -> Path:
+    candidate = Path(path).expanduser()
+    if not candidate.is_absolute():
+        candidate = output_directory() / candidate
+    if not candidate.name.lower().endswith(".seq"):
+        raise ValueError("sequence files end in .seq")
+    if not candidate.is_file():
+        raise ValueError(f"{candidate} does not exist")
+    return candidate
+
+
+def render_sequence_file(
+    design: Optional[Dict[str, Any]] = None,
+    path: Optional[str] = None,
+    time_window_ms: Optional[List[float]] = None,
+    png_filename: Optional[str] = None,
+):
+    """PNG bytes and caption of a sequence diagram; png is None on errors."""
+    if (design is None) == (path is None):
+        raise ValueError("give either design or path")
+    if png_filename is not None:
+        _bare_name(png_filename, ".png")
+    window = None
+    if time_window_ms is not None:
+        if len(time_window_ms) != 2:
+            raise ValueError("time_window_ms must be [start, end]")
+        window = (time_window_ms[0] / 1e3, time_window_ms[1] / 1e3)
+    info: Dict[str, Any] = {}
+    if design is not None:
+        report = sequences.validate_sequence_design(design)
+        if not report["valid"]:
+            return None, {"rendered": False, **report}
+        program = sequences._program_from_sequence(sequences.build_sequence(design))
+        nucleus = design.get("nucleus") or "H1"
+        title = sequences.SEQUENCES[str(design["sequence"]).lower()].title
+        info["warnings"] = report["warnings"]
+    else:
+        source = resolve_sequence_path(path)
+        loaded = sequences.load_sequence_report(source)
+        program = sequences.load_program(source)
+        nucleus = loaded["summary"]["nucleus"]
+        title = source.name
+        info["path"] = str(source)
+    png, caption = sequences.render_sequence_png(
+        program, nucleus, window_s=window, title=title
+    )
+    info.update({"rendered": True, **caption})
+    if png_filename is not None:
+        directory = output_directory()
+        directory.mkdir(parents=True, exist_ok=True)
+        target = directory / png_filename
+        target.write_bytes(png)
+        info["png_path"] = str(target)
+    return png, info
+
+
 def _image_class():
     try:  # mcp >= 2
         from mcp.server.mcpserver import Image
@@ -291,6 +436,83 @@ def build_server():
         if png is None:
             return text
         return [_image_class()(data=png, format="png"), text]
+
+    @server.tool()
+    def list_sequences() -> List[Dict[str, Any]]:
+        """Sequences the simulator can build: name, kind (imaging,
+        spectroscopy, ...), one-line summary and the GUI source name."""
+        return sequences.list_sequences()
+
+    @server.tool()
+    def get_sequence_schema(sequence: str) -> Dict[str, Any]:
+        """JSON Schema of a design for one sequence: every parameter with
+        type, default and unit, the scanner limits, and the builder's full
+        documentation in x-builder-documentation."""
+        return sequences.sequence_design_schema(sequence)
+
+    @server.tool()
+    def default_sequence(sequence: str, nucleus: str = "H1") -> Dict[str, Any]:
+        """A complete design with every parameter at its default; it builds."""
+        return sequences.default_sequence(sequence, nucleus)
+
+    @server.tool()
+    def list_sequence_examples() -> List[Dict[str, Any]]:
+        """Example sequence designs that the simulator's tests build."""
+        return sequences.list_sequence_examples()
+
+    @server.tool()
+    def get_sequence_example(name: str) -> Dict[str, Any]:
+        """One sequence example: title, description and the full design."""
+        return sequences.get_sequence_example(name)
+
+    @server.tool()
+    def validate_sequence(design: Dict[str, Any]) -> Dict[str, Any]:
+        """Check a sequence design by building it and running the Pulseq
+        timing check. Returns valid, errors and warnings (field path,
+        message, suggestion) and a summary: realized TE/TR, FOV, matrix,
+        voxel size, duration, RF/ADC counts, dwell, peak gradient (mT/m),
+        slew (T/m/s) and B1 (µT)."""
+        return sequences.validate_sequence_design(design)
+
+    @server.tool()
+    def save_sequence(
+        design: Dict[str, Any], filename: str, overwrite: bool = False
+    ) -> Dict[str, Any]:
+        """Validate and save a design as a Pulseq .seq file the GUI loads,
+        plus <name>.design.json next to it. Writes only into the server's
+        output directory; filename must be a bare name like 'flash.seq'."""
+        return save_sequence_file(design, filename, overwrite)
+
+    @server.tool()
+    def load_sequence(path: str) -> Dict[str, Any]:
+        """Read a .seq file (bare name: output directory; else absolute
+        path): summary of timing, RF, gradients and ADC, plus the editable
+        design when it was written by save_sequence."""
+        return sequences.load_sequence_report(resolve_sequence_path(path))
+
+    @server.tool()
+    def render_sequence(
+        design: Optional[Dict[str, Any]] = None,
+        path: Optional[str] = None,
+        time_window_ms: Optional[List[float]] = None,
+        png_filename: Optional[str] = None,
+    ):
+        """Sequence diagram: RF |B1| and phase, Gx/Gy/Gz in mT/m, ADC shaded.
+        Give either a design or a .seq path. Default window: from the start
+        to the first RF pulse after the first readout (one TR with
+        preparation); time_window_ms [start, end] shows another part.
+        png_filename also saves the picture in the output directory."""
+        png, info = render_sequence_file(design, path, time_window_ms, png_filename)
+        text = json.dumps(info, indent=1)
+        if png is None:
+            return text
+        return [_image_class()(data=png, format="png"), text]
+
+    @server.resource(
+        "blochsim://guide/sequence", name="sequence-guide", mime_type="text/markdown"
+    )
+    def sequence_guide_resource() -> str:
+        return SEQUENCE_GUIDE
 
     @server.resource(
         "blochsim://schema/phantom-design",
