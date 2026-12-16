@@ -153,6 +153,17 @@ def load_phantom_report(path) -> Dict[str, Any]:
 
     phantom = load_phantom_object(path)
     report: Dict[str, Any] = {"path": str(path), "summary": describe_phantom(phantom)}
+    if hasattr(phantom, "anatomy_labels") and hasattr(phantom, "config"):
+        from .mouse import mouse_design_from_phantom
+
+        report["editable"] = True
+        report["kind"] = "mouse"
+        report["design"] = mouse_design_from_phantom(phantom)
+        report["note"] = (
+            "A mouse perfusion phantom: edit the design and check it with "
+            "validate_mouse_phantom, save it with save_mouse_phantom."
+        )
+        return report
     data = getattr(phantom, "metadata", {}).get("phantom_design")
     if data is None:
         report["editable"] = False
@@ -165,6 +176,7 @@ def load_phantom_report(path) -> Dict[str, Any]:
         return report
     design = PhantomDesign.from_phantom(phantom)
     report["editable"] = True
+    report["kind"] = "shapes"
     report["design"] = _json_ready(design.to_dict())
     return report
 

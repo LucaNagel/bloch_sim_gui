@@ -16,7 +16,7 @@ import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from . import catalog, sequences
+from . import catalog, mouse, sequences
 from .preview import (
     LOADABLE_SUFFIXES,
     load_phantom_object,
@@ -57,6 +57,21 @@ save under a new name.
 Pitfalls: peak `frequency_ppm` is RELATIVE to `spectral_reference_ppm`;
 times are seconds; lengths are metres; `size` is the full width as a fraction
 of the FOV; 13C at natural abundance needs `isotope_enrichment` 0.011.
+
+MOUSE PHANTOMS
+For in-vivo studies (hyperpolarized 13C pyruvate/lactate/Z-OMPD, 1H tissue
+water, 1H Gd DCE) use the procedural mouse instead of shapes: a mouse design
+is a flat JSON object of configuration fields (anatomy scale, injection,
+perfusion per organ, kPL/kPA per organ, renal excretion, relaxation).
+1. get_mouse_schema: fields with unit and default, compounds per nucleus
+   with their pools (absolute ppm, offset Hz) and what is NOT modelled
+   (e.g. bicarbonate).
+2. default_mouse_phantom(nucleus, compound) and change only what you need.
+3. validate_mouse_phantom; render_mouse_phantom shows anatomy plus bolus
+   and kidney pool curves (peak times in the caption).
+4. save_mouse_phantom writes the .npz the GUI loads.
+Use injection_polarization_percent (absolute %) for HP compounds, and
+transverse_decay "t2" for bSSFP readouts, "t2_star" for EPI/CSI/FLASH.
 
 SEQUENCES
 A sequence design names one of the simulator's Pulseq builders and its
@@ -191,6 +206,77 @@ def save_phantom_file(
         "warnings": report["warnings"],
         "summary": report["summary"],
     }
+
+
+def save_mouse_phantom_file(
+    design: Dict[str, Any], filename: str, overwrite: bool = False
+) -> Dict[str, Any]:
+    """Validate, build and save a mouse design into :func:`output_directory`."""
+    name = _bare_name(filename, ".npz")
+    report = mouse.validate_mouse_phantom(design)
+    if not report["valid"]:
+        return {"saved": False, **report}
+    if report["summary"]["voxel_count"] > MAX_SAVE_VOXELS:
+        raise ValueError(
+            f"{report['summary']['voxel_count']:,} voxels exceed the limit of "
+            f"{MAX_SAVE_VOXELS:,}"
+        )
+    directory = output_directory()
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / name
+    if path.exists() and not overwrite:
+        raise ValueError(f"{path} exists; pass overwrite=true to replace it")
+    phantom = mouse.build_mouse_config(design).build()
+    phantom.save(path)
+    return {
+        "saved": True,
+        "path": str(path),
+        "how_to_open": 'GUI: Phantom tab, type "Load from File..." → Load '
+        "Phantom...; Python: blochsimulator.mouse_phantom."
+        "MousePerfusionPhantom.load(path)",
+        "warnings": report["warnings"],
+        "summary": report["summary"],
+    }
+
+
+def render_mouse_file(
+    design: Optional[Dict[str, Any]] = None,
+    path: Optional[str] = None,
+    slice_center: Optional[List[float]] = None,
+    png_filename: Optional[str] = None,
+):
+    """PNG bytes and caption of a mouse design or file; png None on errors."""
+    if (design is None) == (path is None):
+        raise ValueError("give either design or path")
+    if png_filename is not None:
+        _bare_name(png_filename, ".png")
+    info: Dict[str, Any] = {}
+    if design is not None:
+        report = mouse.validate_mouse_phantom(design)
+        if not report["valid"]:
+            return None, {"rendered": False, **report}
+        if report["summary"]["voxel_count"] > MAX_SAVE_VOXELS:
+            raise ValueError(
+                f"{report['summary']['voxel_count']:,} voxels exceed the limit "
+                f"of {MAX_SAVE_VOXELS:,}"
+            )
+        phantom = mouse.build_mouse_config(design).build()
+        info["warnings"] = report["warnings"]
+    else:
+        source = resolve_phantom_path(path)
+        phantom = load_phantom_object(source)
+        if not hasattr(phantom, "anatomy_labels"):
+            raise ValueError(f"{source} is not a mouse phantom; use render_phantom")
+        info["path"] = str(source)
+    png, caption = mouse.render_mouse_png(phantom, slice_center=slice_center)
+    info.update({"rendered": True, **caption})
+    if png_filename is not None:
+        directory = output_directory()
+        directory.mkdir(parents=True, exist_ok=True)
+        target = directory / png_filename
+        target.write_bytes(png)
+        info["png_path"] = str(target)
+    return png, info
 
 
 def resolve_phantom_path(path: str) -> Path:
@@ -415,7 +501,8 @@ def build_server():
         """Read a phantom file (.npz, .h5, .hdf5, .nc): a bare name is looked
         up in the output directory, otherwise give an absolute path. Returns
         a summary (matrix, FOV, components with voxel counts and extent in
-        mm) and, for files made by the designer, the editable design."""
+        mm) and the editable design: kind "shapes" (designer, edit with
+        validate_phantom) or kind "mouse" (edit with validate_mouse_phantom)."""
         return load_phantom_report(resolve_phantom_path(path))
 
     @server.tool()
@@ -432,6 +519,60 @@ def build_server():
         with the most signal). png_filename also saves the picture in the
         output directory."""
         png, info = render_phantom_file(design, path, slice_center, png_filename)
+        text = json.dumps(info, indent=1)
+        if png is None:
+            return text
+        return [_image_class()(data=png, format="png"), text]
+
+    @server.tool()
+    def get_mouse_schema() -> Dict[str, Any]:
+        """Mouse perfusion phantom: every configuration field with unit,
+        default and meaning; compounds per nucleus with their pools
+        (absolute ppm, offset in Hz, T1, T2*); tissue labels; and what is
+        not modelled (e.g. bicarbonate)."""
+        return mouse.mouse_phantom_schema()
+
+    @server.tool()
+    def default_mouse_phantom(
+        nucleus: str = "C13",
+        compound: Optional[str] = None,
+        field_strength_t: float = 7.0,
+    ) -> Dict[str, Any]:
+        """The GUI designer's default mouse as an editable design. nucleus
+        C13 (compound pyruvate, lactate, z_ompd, contrast_agent) or H1
+        (none = tissue water, contrast_agent = Gd DCE)."""
+        return mouse.default_mouse_phantom(nucleus, compound, field_strength_t)
+
+    @server.tool()
+    def validate_mouse_phantom(design: Dict[str, Any]) -> Dict[str, Any]:
+        """Check a mouse design (only the fields you change are needed).
+        Returns valid, errors and warnings with field paths, and a summary:
+        voxel size, dose (µmol, mmol/kg), polarization in %, pools with
+        absolute ppm and offset Hz, kPL/kPA per organ, excretion."""
+        return mouse.validate_mouse_phantom(design)
+
+    @server.tool()
+    def save_mouse_phantom(
+        design: Dict[str, Any], filename: str, overwrite: bool = False
+    ) -> Dict[str, Any]:
+        """Validate, build and save a mouse design as .npz the GUI loads.
+        Writes only into the server's output directory; filename must be a
+        bare name such as 'mouse_pyruvate.npz'."""
+        return save_mouse_phantom_file(design, filename, overwrite)
+
+    @server.tool()
+    def render_mouse_phantom(
+        design: Optional[Dict[str, Any]] = None,
+        path: Optional[str] = None,
+        slice_center: Optional[List[float]] = None,
+        png_filename: Optional[str] = None,
+    ):
+        """Picture of a mouse phantom: tissue labels in axial/coronal
+        (through the kidneys) and sagittal (midline) slices, the injected
+        compound per organ over time, and the pools in a kidney cortex
+        voxel. The caption lists peak times. Give a design or a file path;
+        png_filename also saves the picture in the output directory."""
+        png, info = render_mouse_file(design, path, slice_center, png_filename)
         text = json.dumps(info, indent=1)
         if png is None:
             return text
