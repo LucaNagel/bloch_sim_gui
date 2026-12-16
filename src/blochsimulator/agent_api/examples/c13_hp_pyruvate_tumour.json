@@ -1,0 +1,37 @@
+{
+  "title": "Hyperpolarized 13C pyruvate with a tumour at 3 T",
+  "description": "Dynamic design: a box of tissue with hyperpolarized pyruvate (initial_polarization 1e4 x thermal) converting to lactate; a tumour sphere has kPL 0.05/s, the rest 0.01/s. Reference on pyruvate.",
+  "design": {
+    "schema_version": 1,
+    "name": "HP pyruvate tumour",
+    "shape": [24, 24, 8],
+    "fov_m": [0.04, 0.04, 0.02],
+    "field_strength_t": 3.0,
+    "nucleus": "C13",
+    "spectral_reference_ppm": 171.076,
+    "spectral_window_center_ppm": 177.0,
+    "spectral_bandwidth_ppm": 20.0,
+    "spectral_points": 512,
+    "supersampling_enabled": false,
+    "dynamic_enabled": true,
+    "pyruvate_peak_name": "Pyruvate",
+    "lactate_peak_name": "Lactate",
+    "default_kpl_s_inv": 0.01,
+    "shapes": [
+      {
+        "name": "Tissue",
+        "kind": "box",
+        "center": [0.5, 0.5, 0.5],
+        "size": [0.8, 0.8, 0.8],
+        "t1_s": 30.0,
+        "peaks": [
+          {"name": "Pyruvate", "amplitude": 1.0, "frequency_ppm": 0.0, "t2_star_s": 0.0756, "t1_s": 30.0, "initial_polarization": 10000.0},
+          {"name": "Lactate", "amplitude": 0.0, "frequency_ppm": 12.274, "t2_star_s": 0.03, "t1_s": 24.0, "initial_polarization": 0.0}
+        ]
+      }
+    ],
+    "kinetic_regions": [
+      {"name": "Tumour", "kind": "ellipsoid", "center": [0.65, 0.5, 0.5], "size": [0.3, 0.3, 0.6], "kpl_s_inv": 0.05}
+    ]
+  }
+}

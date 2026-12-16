@@ -1,0 +1,41 @@
+{
+  "title": "13C pyruvate and lactate vials at 3 T",
+  "description": "Two 13C-labelled cylinders (pyruvate, lactate) side by side in a 40 mm FOV. Reference on pyruvate, so lactate sits at +12.27 ppm. Static thermal phantom.",
+  "design": {
+    "schema_version": 1,
+    "name": "Pyruvate and lactate vials",
+    "shape": [32, 32, 32],
+    "fov_m": [0.04, 0.04, 0.04],
+    "field_strength_t": 3.0,
+    "nucleus": "C13",
+    "spectral_reference_ppm": 171.076,
+    "spectral_window_center_ppm": 177.0,
+    "spectral_bandwidth_ppm": 20.0,
+    "spectral_points": 512,
+    "supersampling_enabled": true,
+    "supersampling_factor": 2,
+    "isotope_enrichment": 1.0,
+    "shapes": [
+      {
+        "name": "Pyruvate vial",
+        "kind": "cylinder",
+        "center": [0.3, 0.5, 0.5],
+        "size": [0.3, 0.3, 0.8],
+        "t1_s": 30.0,
+        "peaks": [
+          {"name": "Pyruvate", "amplitude": 1.0, "frequency_ppm": 0.0, "t2_star_s": 0.0756, "t1_s": 30.0}
+        ]
+      },
+      {
+        "name": "Lactate vial",
+        "kind": "cylinder",
+        "center": [0.7, 0.5, 0.5],
+        "size": [0.3, 0.3, 0.8],
+        "t1_s": 24.0,
+        "peaks": [
+          {"name": "Lactate", "amplitude": 0.5, "frequency_ppm": 12.274, "t2_star_s": 0.03, "t1_s": 24.0}
+        ]
+      }
+    ]
+  }
+}

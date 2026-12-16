@@ -16,3 +16,4 @@ include examples/spin_echo_analysis.ipynb
 include examples/spin_echo_analysis_data.h5
 recursive-include rfpulses *
 recursive-include src/blochsimulator/rfpulses *.txt *.dat *.json *.exc
+recursive-include src/blochsimulator/agent_api/examples *.json
