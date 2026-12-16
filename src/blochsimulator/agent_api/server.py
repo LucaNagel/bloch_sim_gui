@@ -92,6 +92,26 @@ Workflow:
 5. save_sequence writes a .seq the GUI loads (sequence source
    "Pulseq .seq file") plus the design next to it.
 
+Dynamic metabolite-selective imaging (HP 13C, sequence "spsp_epi"):
+1. get_sequence_example("c13_spsp_epi_mouse_7t") or
+   default_sequence("spsp_epi"). parameters.metabolites lists every peak
+   with ABSOLUTE ppm: targets get flip_angle_deg, peaks only to suppress
+   get "excite": false. parameters.cycle: order (metabolite per step),
+   frames, frame_time_s (one pass through order), center_frequency
+   "per_metabolite" (RF and receiver on the target; default) or
+   "reference". The other parameters are EPI ones; TR, repetitions, flip
+   and RF pulse type follow from the design. echo_time_s null = shortest.
+2. validate_sequence designs one SPSP pulse per target (about 1 s each).
+   Errors at parameters.metabolites[i] mean no pulse separates the peaks;
+   at parameters.cycle.frame_time_s the frame is too short. Read
+   summary.spsp: pulses (duration, spectral bandwidth, B1, leak, aliased
+   passbands), flip_angle_matrix_deg (off-resonance excitation),
+   temporal_resolution_s and not_modelled_in_mouse_phantom.
+3. render_sequence shows the frame cycle and each pulse's spectral
+   profile; save_sequence as usual (the GUI loads the .seq).
+Bicarbonate is not modelled in the mouse phantom: a design may excite it,
+the simulation then shows no signal there.
+
 Pitfalls: the default scanner is a preclinical system (400 mT/m,
 3000 T/m/s); for a clinical scanner set scanner max_grad_mtm ≈ 40 and
 max_slew_tms ≈ 150-200. Pass null for TR to get the shortest possible.
@@ -138,8 +158,9 @@ Choosing a sequence:
 - anatomy, T1/PD: `flash`; T2: `rare`; fast or dynamic: `epi`, `spiral`
 - spectra per voxel: `csi` (phase-encoded FID), `epsi_mge` (echo train)
 - one voxel: `press`; whole slice: `slice_fid`
-- hyperpolarized 13C metabolite imaging: `ss_bssfp`, `me_bssfp`,
-  `radial_me_bssfp`, `epi`
+- hyperpolarized 13C metabolite imaging: `spsp_epi` (one SPSP pulse and
+  flip angle per metabolite, cycled frame by frame), `ss_bssfp`,
+  `me_bssfp`, `radial_me_bssfp`, `epi`
 - T1 mapping: `inversion_recovery` (EPI readout default; with `readout`
   "gre" or "turboflash" the FLASH parameters apply)
 - slice profile of one pulse: `slice_selection`
@@ -401,24 +422,42 @@ def render_sequence_file(
             raise ValueError("time_window_ms must be [start, end]")
         window = (time_window_ms[0] / 1e3, time_window_ms[1] / 1e3)
     info: Dict[str, Any] = {}
+    spsp_design = None
     if design is not None:
         report = sequences.validate_sequence_design(design)
         if not report["valid"]:
             return None, {"rendered": False, **report}
-        program = sequences._program_from_sequence(sequences.build_sequence(design))
-        nucleus = design.get("nucleus") or "H1"
-        title = sequences.SEQUENCES[str(design["sequence"]).lower()].title
+        key = str(design["sequence"]).strip().lower()
+        nucleus = design.get("nucleus") or sequences.default_nucleus(key)
+        title = sequences.SEQUENCES[key].title
         info["warnings"] = report["warnings"]
+        if key == "spsp_epi":
+            spsp_design = design
     else:
         source = resolve_sequence_path(path)
         loaded = sequences.load_sequence_report(source)
-        program = sequences.load_program(source)
         nucleus = loaded["summary"]["nucleus"]
         title = source.name
         info["path"] = str(source)
-    png, caption = sequences.render_sequence_png(
-        program, nucleus, window_s=window, title=title
-    )
+        saved = loaded.get("design") or {}
+        if str(saved.get("sequence", "")).lower() == "spsp_epi":
+            spsp_design = saved
+    if spsp_design is not None and window is None:
+        # One frame cycle and each pulse's spectral profile; a time window
+        # shows the ordinary gradient/RF diagram instead.
+        from . import spsp_epi
+
+        png, caption = spsp_epi.render_png(
+            spsp_epi.compile_design(spsp_design), nucleus, title
+        )
+    else:
+        if design is not None:
+            program = sequences._program_from_sequence(sequences.build_sequence(design))
+        else:
+            program = sequences.load_program(source)
+        png, caption = sequences.render_sequence_png(
+            program, nucleus, window_s=window, title=title
+        )
     info.update({"rendered": True, **caption})
     if png_filename is not None:
         directory = output_directory()
@@ -592,8 +631,11 @@ def build_server():
         return sequences.sequence_design_schema(sequence)
 
     @server.tool()
-    def default_sequence(sequence: str, nucleus: str = "H1") -> Dict[str, Any]:
-        """A complete design with every parameter at its default; it builds."""
+    def default_sequence(
+        sequence: str, nucleus: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """A complete design with every parameter at its default; it builds.
+        nucleus defaults to H1 (C13 for spsp_epi)."""
         return sequences.default_sequence(sequence, nucleus)
 
     @server.tool()
@@ -612,7 +654,10 @@ def build_server():
         timing check. Returns valid, errors and warnings (field path,
         message, suggestion) and a summary: realized TE/TR, FOV, matrix,
         voxel size, duration, RF/ADC counts, dwell, peak gradient (mT/m),
-        slew (T/m/s) and B1 (µT)."""
+        slew (T/m/s) and B1 (µT). For spsp_epi, summary.spsp adds per pulse
+        duration, spectral bandwidth, B1 and leak, the flip angle every
+        metabolite gets from every pulse, the frame cycle and the temporal
+        resolution per metabolite."""
         return sequences.validate_sequence_design(design)
 
     @server.tool()
@@ -642,6 +687,9 @@ def build_server():
         Give either a design or a .seq path. Default window: from the start
         to the first RF pulse after the first readout (one TR with
         preparation); time_window_ms [start, end] shows another part.
+        For spsp_epi without time_window_ms: one frame cycle (which
+        metabolite when) and the spectral profile of every pulse with the
+        metabolite lines marked.
         png_filename also saves the picture in the output directory."""
         png, info = render_sequence_file(design, path, time_window_ms, png_filename)
         text = json.dumps(info, indent=1)

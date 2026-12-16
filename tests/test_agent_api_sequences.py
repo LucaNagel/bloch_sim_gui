@@ -267,3 +267,183 @@ def test_mcp_server_exposes_sequence_tools(tmp_path, monkeypatch):
     contents = picture[0] if isinstance(picture, tuple) else picture
     contents = getattr(contents, "content", contents)
     assert [getattr(item, "type", None) for item in contents] == ["image", "text"]
+
+
+# --------------------------------------------------------------------------
+# Spectral-spatial EPI (dynamic metabolite imaging)
+# --------------------------------------------------------------------------
+
+SPSP_EXAMPLE = "c13_spsp_epi_mouse_7t"
+
+
+def _spsp_design(**changes):
+    design = json.loads(
+        json.dumps(sequences.get_sequence_example(SPSP_EXAMPLE)["design"])
+    )
+    for path, value in changes.items():
+        target = design["parameters"]
+        keys = path.split("__")
+        for key in keys[:-1]:
+            target = target[int(key)] if key.isdigit() else target[key]
+        last = keys[-1]
+        if value is None and last.startswith("drop_"):
+            target.pop(last[len("drop_") :])
+        elif last.isdigit():
+            target[int(last)] = value
+        else:
+            target[last] = value
+    return design
+
+
+@pytest.fixture(scope="module")
+def spsp_report():
+    return sequences.validate_sequence_design(_spsp_design())
+
+
+def test_spsp_example_reports_pulses_flips_and_temporal_resolution(spsp_report):
+    report = spsp_report
+    assert report["valid"], report["errors"]
+    summary = report["summary"]
+    assert summary["repetitions"] == 60
+    assert summary["repetition_time_s"] == pytest.approx(1.0)
+    assert summary["flip_angle_deg"] == {"Pyruvate": 5, "Lactate": 15, "Alanine": 15}
+    spsp = summary["spsp"]
+    assert spsp["temporal_resolution_s"] == {
+        "Pyruvate": 3.0,
+        "Lactate": 3.0,
+        "Alanine": 3.0,
+    }
+    assert [pulse["target"] for pulse in spsp["pulses"]] == [
+        "Pyruvate",
+        "Lactate",
+        "Alanine",
+    ]
+    for pulse in spsp["pulses"]:
+        assert 0 < pulse["duration_s"] <= 0.03
+        assert pulse["spectral_bandwidth_hz"] > 0
+        assert pulse["peak_b1_ut"] > 0
+        assert pulse["meets_leak_tolerance"]
+    matrix = spsp["flip_angle_matrix_deg"]
+    assert matrix["Lactate"]["Lactate"] == pytest.approx(15, abs=0.5)
+    assert matrix["Pyruvate"]["Pyruvate"] == pytest.approx(5, abs=0.2)
+    assert matrix["Lactate"]["Pyruvate"] < 0.05 * 15 + 0.01
+    assert set(matrix["Alanine"]) == {"Pyruvate", "Lactate", "Alanine", "Bicarbonate"}
+    steps = spsp["cycle"]["steps"]
+    assert [step["target"] for step in steps] == ["Pyruvate", "Lactate", "Alanine"]
+    assert steps[1]["rf_and_receiver_hz_from_reference"] == pytest.approx(919.8, abs=1)
+    assert [item["name"] for item in spsp["not_modelled_in_mouse_phantom"]] == [
+        "Bicarbonate"
+    ]
+    assert any(
+        "Bicarbonate" in warning["message"] and "not modelled" in warning["message"]
+        for warning in report["warnings"]
+    )
+
+
+def test_spsp_default_design_is_c13_and_builds():
+    design = sequences.default_sequence("spsp_epi")
+    assert design["nucleus"] == "C13"
+    parameters = sequences.sequence_design_schema("spsp_epi")["properties"][
+        "parameters"
+    ]["properties"]
+    assert {"metabolites", "cycle", "pulse", "fov_m"} <= set(parameters)
+    assert not {"flip_angle_deg", "repetitions", "repetition_time_s"} & set(parameters)
+
+
+@pytest.mark.parametrize(
+    "changes, path",
+    [
+        ({"cycle__order__1": "Lactat"}, "parameters.cycle.order[1]"),
+        ({"metabolites__1__drop_flip_angle_deg": None}, "parameters.metabolites[1]"),
+        ({"flip_angle_deg": 10}, "parameters.flip_angle_deg"),
+        ({"cycle__frame_time_s": 0.03}, "parameters.cycle.frame_time_s"),
+        ({"cycle__center_frequency": "middle"}, "parameters.cycle.center_frequency"),
+        ({"metabolites__0__ppm": "high"}, "parameters.metabolites[0].ppm"),
+    ],
+)
+def test_spsp_errors_point_at_the_field(changes, path):
+    report = sequences.validate_sequence_design(_spsp_design(**changes))
+    assert not report["valid"]
+    paths = _paths(report["errors"])
+    assert any(item.startswith(path) for item in paths), report["errors"]
+    for error in report["errors"]:
+        assert error["message"]
+
+
+def test_spsp_short_frame_names_the_minimum():
+    report = sequences.validate_sequence_design(_spsp_design(cycle__frame_time_s=0.03))
+    error = next(
+        e for e in report["errors"] if e["path"] == "parameters.cycle.frame_time_s"
+    )
+    assert "needs" in error["message"]
+    assert "frame_time_s ≥" in error["suggestion"]
+
+
+def test_spsp_close_peaks_warn_or_fail_as_not_separable():
+    design = _spsp_design()
+    design["parameters"]["metabolites"].append(
+        {"name": "Pyruvate hydrate", "ppm": 171.3, "excite": False}
+    )
+    report = sequences.validate_sequence_design(design)
+    findings = report["errors"] + report["warnings"]
+    assert any(
+        "separ" in item["message"].lower() and "hydrate" in item["message"]
+        for item in findings
+    ), findings
+
+
+def test_spsp_render_shows_frame_cycle_and_profiles(tmp_path, monkeypatch):
+    monkeypatch.setenv(server.OUTPUT_DIR_ENV, str(tmp_path))
+    design = _spsp_design()
+    png, info = server.render_sequence_file(design=design)
+    assert png.startswith(b"\x89PNG")
+    assert info["frame_cycle"]
+    assert {pulse["target"] for pulse in info["pulses"]} == {
+        "Pyruvate",
+        "Lactate",
+        "Alanine",
+    }
+    server.save_sequence_file(design, "s.seq")
+    png, info = server.render_sequence_file(path="s.seq")
+    assert png.startswith(b"\x89PNG") and info["frame_cycle"]
+    _, info = server.render_sequence_file(design=design, time_window_ms=[0, 40])
+    assert "frame_cycle" not in info and info["rf_pulses_shown"] >= 1
+
+
+def test_mcp_server_plans_an_spsp_epi(tmp_path, monkeypatch):
+    pytest.importorskip("mcp")
+    monkeypatch.setenv(server.OUTPUT_DIR_ENV, str(tmp_path))
+    design = _spsp_design()
+    design["parameters"]["metabolites"][1]["flip_angle_deg"] = 15
+    design["parameters"]["metabolites"][2] = {
+        "name": "Bicarbonate",
+        "ppm": 160.9,
+        "flip_angle_deg": 90,
+    }
+    design["parameters"]["metabolites"][3] = {
+        "name": "Alanine",
+        "ppm": 176.5,
+        "excite": False,
+    }
+    design["parameters"]["cycle"]["order"] = ["Pyruvate", "Lactate", "Bicarbonate"]
+
+    async def run():
+        app = server.build_server()
+        default = await app.call_tool("default_sequence", {"sequence": "spsp_epi"})
+        output = await app.call_tool("validate_sequence", {"design": design})
+        picture = await app.call_tool("render_sequence", {"design": design})
+        await app.call_tool("save_sequence", {"design": design, "filename": "s.seq"})
+        return default, output, picture
+
+    default, output, picture = asyncio.run(run())
+    text = lambda value: json.dumps(  # noqa: E731
+        value, default=lambda item: getattr(item, "text", str(item))
+    )
+    assert "C13" in text(default)
+    body = text(output)
+    assert '\\"valid\\": true' in body or '"valid": true' in body
+    assert "flip_angle_matrix_deg" in body and "Bicarbonate" in body
+    assert (tmp_path / "s.seq").is_file()
+    contents = picture[0] if isinstance(picture, tuple) else picture
+    contents = getattr(contents, "content", contents)
+    assert [getattr(item, "type", None) for item in contents] == ["image", "text"]

@@ -103,6 +103,15 @@ SEQUENCES: Dict[str, SequenceEntry] = {
         "EPI",
         "Single-shot Cartesian EPI per slice; fast metabolite imaging (13C).",
     ),
+    "spsp_epi": SequenceEntry(
+        _PB,
+        "make_pulseq_epi",
+        "Spectral-spatial EPI (dynamic metabolite imaging)",
+        "metabolite imaging",
+        "EPI",
+        "Dynamic EPI that excites one metabolite per step with its own SPSP "
+        "pulse and flip angle, cycling through metabolites (HP 13C).",
+    ),
     "spiral": SequenceEntry(
         _PB,
         "make_pulseq_spiral",
@@ -373,6 +382,10 @@ def _builder_parameters(function, exclude=()) -> Dict[str, Dict[str, Any]]:
 
 def _parameter_table(name: str) -> Dict[str, Dict[str, Any]]:
     entry = _entry(name)
+    if str(name).strip().lower() == "spsp_epi":
+        from . import spsp_epi
+
+        return spsp_epi.parameter_table()
     builder = entry.builder
     if name != "inversion_recovery":
         return _builder_parameters(builder)
@@ -446,6 +459,10 @@ def sequence_design_schema(name: str) -> Dict[str, Any]:
     key = str(name).strip().lower()
     builder = entry.builder
     doc = inspect.getdoc(builder) or ""
+    if key == "spsp_epi":
+        from . import spsp_epi
+
+        doc = (inspect.getdoc(spsp_epi) or "") + "\n\nEPI builder:\n" + doc
     return {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": f"Bloch simulator sequence design: {entry.title}",
@@ -458,7 +475,7 @@ def sequence_design_schema(name: str) -> Dict[str, Any]:
             "nucleus": {
                 "type": "string",
                 "enum": sorted(NUCLEUS_GAMMA_HZ_PER_T),
-                "default": "H1",
+                "default": default_nucleus(key),
             },
             "scanner": _scanner_schema(),
             "parameters": {
@@ -472,13 +489,24 @@ def sequence_design_schema(name: str) -> Dict[str, Any]:
     }
 
 
-def default_sequence(name: str, nucleus: str = "H1") -> Dict[str, Any]:
+def default_nucleus(name: str) -> str:
+    """Nucleus a design of this sequence assumes when it names none."""
+    return "C13" if str(name).strip().lower() == "spsp_epi" else "H1"
+
+
+def default_sequence(name: str, nucleus: Optional[str] = None) -> Dict[str, Any]:
     """A complete design with every parameter at the builder default."""
     key = str(name).strip().lower()
     _entry(key)
-    parameters = {
-        param: spec["default"] for param, spec in _parameter_table(key).items()
-    }
+    nucleus = nucleus or default_nucleus(key)
+    if key == "spsp_epi":
+        from . import spsp_epi
+
+        parameters = spsp_epi.default_parameters(nucleus)
+    else:
+        parameters = {
+            param: spec["default"] for param, spec in _parameter_table(key).items()
+        }
     if key == "inversion_recovery":
         own = set(_builder_parameters(SEQUENCES[key].builder))
         parameters = {k: v for k, v in parameters.items() if k in own}
@@ -633,6 +661,10 @@ def build_sequence(design: Mapping[str, Any]):
     from ..sequence.scanner import ScannerParameters
 
     key = str(design["sequence"]).strip().lower()
+    if key == "spsp_epi":
+        from . import spsp_epi
+
+        return spsp_epi.build(design)
     scanner = ScannerParameters(**dict(design.get("scanner") or {}))
     parameters = dict(design.get("parameters") or {})
     for name, value in list(parameters.items()):
@@ -684,7 +716,7 @@ def validate_sequence_design(design: Any) -> Dict[str, Any]:
         errors.append(_finding("sequence", str(error)))
         return {"valid": False, "errors": errors, "warnings": warnings}
     key = str(name).strip().lower()
-    nucleus = design.get("nucleus", "H1")
+    nucleus = design.get("nucleus") or default_nucleus(key)
     if nucleus not in NUCLEUS_GAMMA_HZ_PER_T:
         errors.append(
             _finding(
@@ -719,6 +751,10 @@ def validate_sequence_design(design: Any) -> Dict[str, Any]:
     if not isinstance(parameters, Mapping):
         errors.append(_finding("parameters", "must be an object"))
         parameters = {}
+    if key == "spsp_epi":
+        if errors:
+            return {"valid": False, "errors": errors, "warnings": warnings}
+        return _validate_spsp_epi(design, nucleus, scanner)
     table = _parameter_table(key)
     for item, value in parameters.items():
         if item not in table:
@@ -726,7 +762,8 @@ def validate_sequence_design(design: Any) -> Dict[str, Any]:
                 hint = (
                     "set it at the top level"
                     if item in {"nucleus", "scanner_parameters"}
-                    else "custom and spectral-spatial pulses need the GUI or Python"
+                    else "for spectral-spatial pulses use sequence 'spsp_epi'; "
+                    "custom pulses need the GUI or Python"
                 )
                 errors.append(_finding(f"parameters.{item}", "not settable here", hint))
                 continue
@@ -778,6 +815,79 @@ def validate_sequence_design(design: Any) -> Dict[str, Any]:
     summary = summarize_sequence(sequence, program, nucleus, scanner)
     warnings.extend(summary.pop("_warnings", []))
     warnings.extend(_realized_timing_warnings(parameters, summary))
+    return {"valid": True, "errors": [], "warnings": warnings, "summary": summary}
+
+
+def _validate_spsp_epi(design, nucleus, scanner) -> Dict[str, Any]:
+    """Validation of a spectral-spatial EPI design (see :mod:`.spsp_epi`)."""
+    from ..sequence.pulseq_builders import make_pulseq_epi
+    from ..sequence.scanner import ScannerParameters
+    from . import spsp_epi
+
+    parameters = design.get("parameters") or {}
+    warnings = _plausibility(
+        {k: v for k, v in parameters.items() if k not in spsp_epi._OWN_PARAMETERS}
+    )
+    try:
+        compiled = spsp_epi.compile_design(design)
+    except spsp_epi.SpspDesignError as error:
+        return {"valid": False, "errors": error.errors, "warnings": warnings}
+    steps = _acquisition_steps(compiled.epi_kwargs)
+    if steps > MAX_ACQUISITION_STEPS:
+        return {
+            "valid": False,
+            "errors": [
+                _finding(
+                    "parameters.cycle.frames",
+                    f"{steps:,} phase-encoding steps × repetitions × slices "
+                    f"exceed {MAX_ACQUISITION_STEPS:,}",
+                    "fewer frames, slices or a smaller matrix",
+                )
+            ],
+            "warnings": warnings,
+        }
+    try:
+        sequence = make_pulseq_epi(**compiled.epi_kwargs)
+    except (ValueError, TypeError, ArithmeticError) as error:
+        message = str(error)
+        return {
+            "valid": False,
+            "errors": [
+                _finding(_parameter_path(message, spsp_epi.parameter_table()), message)
+            ],
+            "warnings": warnings,
+        }
+    ok, report = sequence.check_timing()
+    if not ok:
+        return {
+            "valid": False,
+            "errors": [
+                _finding(
+                    "parameters",
+                    "Pulseq timing check failed: " + "; ".join(map(str, report[:5])),
+                )
+            ],
+            "warnings": warnings,
+        }
+    program = _program_from_sequence(sequence)
+    summary = summarize_sequence(sequence, program, nucleus, scanner)
+    warnings.extend(summary.pop("_warnings", []))
+    warnings.extend(_realized_timing_warnings(parameters, summary))
+    # The EPI definitions describe the first pulse only; give the per-step view.
+    for name in ("flip_angle_deg", "rf_duration_s", "rf_bandwidth_hz"):
+        summary.pop(name, None)
+    summary["flip_angle_deg"] = {
+        m["name"]: m["flip_angle_deg"] for m in compiled.metabolites if m["excite"]
+    }
+    summary["repetition_time_s"] = compiled.step_time_s
+    summary["rf_duration_s"] = max(
+        float(d.pulse.duration_s) for d in compiled.targets.values()
+    )
+    spsp_warnings, spsp_summary = spsp_epi.check_and_summarize(
+        compiled, nucleus, ScannerParameters(**dict(scanner or {}))
+    )
+    warnings.extend(spsp_warnings)
+    summary["spsp"] = spsp_summary
     return {"valid": True, "errors": [], "warnings": warnings, "summary": summary}
 
 

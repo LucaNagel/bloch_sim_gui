@@ -490,7 +490,9 @@ class SpectralSpatialScheduleEntry:
     strongest pass band and ``amplitude_scale`` is informational only. If it is
     ``None``, the pulse reference waveform is multiplied by
     ``amplitude_scale``. ``repeat_count`` expands adjacent uses before cyclic
-    schedule selection.
+    schedule selection. ``frequency_offset_hz`` (optional, EPI only) moves
+    the RF carrier and the receiver of this step to that offset from the
+    sequence reference; ``None`` keeps the builder's global RF offset.
     """
 
     pulse_id: str
@@ -501,6 +503,7 @@ class SpectralSpatialScheduleEntry:
     enabled: bool = True
     repeat_count: int = 1
     entry_id: str = field(default_factory=lambda: _stable_id("step"))
+    frequency_offset_hz: float | None = None
 
     def __post_init__(self) -> None:
         if not str(self.pulse_id).strip():
@@ -522,6 +525,11 @@ class SpectralSpatialScheduleEntry:
         if repeat_count < 1 or repeat_count != self.repeat_count:
             raise ValueError("schedule repeat_count must be a positive integer")
         object.__setattr__(self, "repeat_count", repeat_count)
+        if self.frequency_offset_hz is not None:
+            frequency_offset_hz = float(self.frequency_offset_hz)
+            if not np.isfinite(frequency_offset_hz):
+                raise ValueError("schedule frequency_offset_hz must be finite or None")
+            object.__setattr__(self, "frequency_offset_hz", frequency_offset_hz)
         object.__setattr__(self, "pulse_id", str(self.pulse_id).strip())
         object.__setattr__(self, "entry_id", str(self.entry_id).strip())
         object.__setattr__(self, "display_name", str(self.display_name))
@@ -553,6 +561,11 @@ class SpectralSpatialScheduleEntry:
             ),
             "enabled": bool(self.enabled),
             "repeat_count": int(self.repeat_count),
+            **(
+                {}
+                if self.frequency_offset_hz is None
+                else {"frequency_offset_hz": float(self.frequency_offset_hz)}
+            ),
         }
 
     @classmethod
