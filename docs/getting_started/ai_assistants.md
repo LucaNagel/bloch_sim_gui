@@ -49,8 +49,9 @@ or by absolute path.
 | Reference | `list_nuclei`, `list_compounds` (shifts and relaxation times with sources) |
 | Phantoms | `get_phantom_schema`, `default_phantom`, `list_examples`, `get_example`, `validate_phantom`, `render_phantom`, `save_phantom`, `load_phantom` |
 | Mouse phantoms | `get_mouse_schema`, `default_mouse_phantom`, `validate_mouse_phantom`, `render_mouse_phantom`, `save_mouse_phantom` |
-| Sequences | `list_sequences`, `get_sequence_schema`, `default_sequence`, `list_sequence_examples`, `get_sequence_example`, `validate_sequence`, `render_sequence`, `save_sequence`, `load_sequence` |
-| Simulation | `check_study`, `simulate`, `simulation_status`, `cancel_simulation`, `render_simulation` |
+| Sequences | `list_sequences`, `get_sequence_schema`, `default_sequence`, `list_sequence_examples`, `get_sequence_example`, `validate_sequence`, `render_sequence`, `render_kspace`, `save_sequence`, `load_sequence` |
+| GUI projects | `load_project` |
+| Simulation | `check_study`, `simulate`, `simulation_status`, `cancel_simulation`, `render_simulation`, `export_simulation` |
 | Analysis | `analyze_simulation`, `sweep_study`, `point_spread_function` |
 
 The server also sends the assistant instructions on how to use these tools.
@@ -78,6 +79,36 @@ returns a picture. `save_*` writes files the GUI loads:
 
 - `.npz` / `.h5` for phantoms;
 - `.seq` for sequences, saved together with their design.
+
+**`render_kspace(design or path)`** draws the k-space trajectory the
+readouts sample, as the GUI's k-space tab does: the path per readout with
+the nominal k_max box, the gradients of the first readout, and the sampling
+PSF in dB. The report gives the readout shape, the coverage of the nominal
+k_max, the largest gap between samples per 1/FOV (above 0.5 the trajectory
+aliases inside the FOV, `alias_free_fov_mm`) and the peak slew rate.
+`frame` (0-based) or `readouts` `[first, last]` (1-based) select what is
+shown. `imperfections` (`delay_s`, `scale`, `eddy_amplitudes`,
+`eddy_time_constants_s`; one number or one value per axis) draws the
+distorted path next to the ideal one and reports the largest deviation in
+k-space cells.
+
+### GUI projects
+
+**`load_project(path)`** reads a `.blochproj` file saved by the GUI and
+reports:
+
+- the phantom, with an editable design for shape phantoms;
+- the stored sequence program, its summary and the GUI form settings;
+- the stored simulation result;
+- the `simulate` options (time step, spoiler, relative noise) that
+  reproduce the GUI run.
+
+A project can be passed as `phantom_path` and `sequence_path` to
+`check_study`, `simulate`, `render_sequence` and `render_kspace`.
+`extract_result="name.nc"` writes the stored result so that
+`render_simulation`, `analyze_simulation` and `export_simulation` can read
+it. The GUI form is not a sequence design: to change the sequence, rebuild
+it with `default_sequence` from the reported settings.
 
 ### Simulation
 
@@ -164,6 +195,22 @@ out-of-slice fraction).
 
 Sweeps and PSFs run as background jobs like `simulate`: follow them with
 `simulation_status` and stop them with `cancel_simulation`.
+
+### Export
+
+**`export_simulation(path, formats)`** writes a result as the GUI's Export
+dialog does, into a folder of the output directory (`directory`, default
+`<result>_export`):
+
+| Format | Output |
+| --- | --- |
+| `netcdf`, `hdf5`, `npz` | The full result |
+| `notebook` | A Jupyter notebook that loads the NetCDF file (written along) |
+| `bruker` | A ParaVision study (`method`, `acqp`, raw data, `2dseq`); `paravision_version` 7.0.0 (default), 6.0.1, 5.1 or 360.3.6; the method follows from the acquisition unless `method_name` is given |
+| `dicom`, `nifti` | Reconstructed images, per pool with `include_pools` and with phase images with `include_phase` |
+
+Each Bruker export adds a new timestamped study folder. Existing files are
+only replaced with `overwrite=true`.
 
 Open `.nc` results in the GUI's Reconstruction Explorer, or in Python:
 

@@ -16,7 +16,7 @@ import numpy as np
 
 from .catalog import _json_ready
 
-LOADABLE_SUFFIXES = (".npz", ".h5", ".hdf5", ".nc")
+LOADABLE_SUFFIXES = (".npz", ".h5", ".hdf5", ".nc", ".blochproj")
 # Outlines get muddled beyond this many components; the rest is still in the
 # grey background and listed in the caption.
 MAX_OUTLINED_COMPONENTS = 10
@@ -30,6 +30,10 @@ def load_phantom_object(path) -> Any:
     from ..spectral_phantom import SpectralPhantom
 
     path = Path(path)
+    if path.name.lower().endswith(".blochproj"):
+        from .projects import load_project_phantom
+
+        return load_project_phantom(path)
     try:
         phantom = DynamicSpectralPhantom.load(path)
         if phantom.metadata.get("phantom_family") == "mouse_perfusion":

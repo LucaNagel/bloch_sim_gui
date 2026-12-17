@@ -3,10 +3,12 @@
 Run it with ``blochsim-mcp`` (stdio).  It needs the optional ``mcp`` package:
 ``pip install "blochsimulator[mcp]"``.
 
-Files are only written by the ``save_*``, ``render_*`` and ``simulate`` tools, and only
+Files are only written by the ``save_*``, ``render_*``, ``simulate``,
+``load_project`` (``extract_result``) and ``export_simulation`` tools, and only
 into one directory: ``$BLOCHSIM_MCP_OUTPUT_DIR`` or, without it,
-``./blochsim_phantoms``.  ``load_phantom`` and ``load_sequence`` read files by
-name from that directory or by absolute path.
+``./blochsim_phantoms``.  ``load_phantom``, ``load_sequence`` and
+``load_project`` read files by name from that directory or by absolute path;
+a GUI project (``.blochproj``) also serves as phantom or sequence file.
 """
 
 from __future__ import annotations
@@ -119,6 +121,25 @@ Pitfalls: the default scanner is a preclinical system (400 mT/m,
 3000 T/m/s); for a clinical scanner set scanner max_grad_mtm ≈ 40 and
 max_slew_tms ≈ 150-200. Pass null for TR to get the shortest possible.
 
+render_kspace(design or path) draws the k-space trajectory the readouts
+sample (coloured per readout, nominal k_max box), the gradients of the
+first readout and the sampling PSF in dB. Report: readout shape, coverage
+of the nominal k_max, largest gap per 1/FOV (> 0.5 aliases inside the
+FOV; alias_free_fov_mm), peak slew. frame (0-based) or readouts [first,
+last] (1-based) select what is shown; imperfections {{"delay_s": 2e-6,
+"scale": [x, y, z], "eddy_amplitudes": [...], "eddy_time_constants_s":
+[...]}} adds the distorted path next to the ideal one (dashed).
+
+GUI PROJECTS
+load_project(path) reads a .blochproj saved by the GUI: its phantom (with
+an editable design for shape phantoms), the stored sequence program with
+the GUI settings, the stored result and simulate options that reproduce
+the GUI run. Pass the project as phantom_path and/or sequence_path to
+check_study, simulate or render_sequence; extract_result="name.nc" writes
+its stored result for render_simulation, analyze_simulation and
+export_simulation. The GUI form is not a sequence design: to change the
+sequence, rebuild it from default_sequence with the GUI settings.
+
 SIMULATION
 Phantom and sequence are each given as a design or as a file (bare name in
 the output directory, or absolute path).
@@ -158,6 +179,10 @@ the output directory, or absolute path).
    a point source: FWHM per axis in mm and voxels, broadening from T2*/HP
    decay over k-space, sidelobes, and the slice profile of 2D sequences.
    Use it for "what is the real resolution / slice thickness".
+7. export_simulation(path, formats) writes the result as the GUI's
+   Export dialog: netcdf, notebook (Jupyter, loads the NetCDF), hdf5, npz,
+   bruker (ParaVision study, paravision_version 7.0.0/6.0.1/5.1/360.3.6),
+   dicom, nifti; into a folder of the output directory.
 Sweeps and PSFs run as jobs like simulate (simulation_status, one job at a
 time); keep phantoms small (tens of thousands of active voxels) unless the
 user wants the full model.
@@ -811,8 +836,8 @@ def resolve_sequence_path(path: str) -> Path:
     candidate = Path(path).expanduser()
     if not candidate.is_absolute():
         candidate = output_directory() / candidate
-    if not candidate.name.lower().endswith(".seq"):
-        raise ValueError("sequence files end in .seq")
+    if not candidate.name.lower().endswith((".seq", ".blochproj")):
+        raise ValueError("sequence files end in .seq (or .blochproj for a GUI project)")
     if not candidate.is_file():
         raise ValueError(f"{candidate} does not exist")
     return candidate
@@ -879,6 +904,135 @@ def render_sequence_file(
         target.write_bytes(png)
         info["png_path"] = str(target)
     return png, info
+
+
+def render_kspace_file(
+    design: Optional[Dict[str, Any]] = None,
+    path: Optional[str] = None,
+    plane: Optional[str] = None,
+    frame: Optional[int] = None,
+    readouts: Optional[List[int]] = None,
+    imperfections: Optional[Dict[str, Any]] = None,
+    psf: Optional[bool] = None,
+    png_filename: Optional[str] = None,
+):
+    """PNG bytes and report of a k-space trajectory; png is None on errors."""
+    from . import kspace
+
+    if (design is None) == (path is None):
+        raise ValueError("give either design or path")
+    if png_filename is not None:
+        _bare_name(png_filename, ".png")
+    info: Dict[str, Any] = {}
+    if design is not None:
+        report = sequences.validate_sequence_design(design)
+        if not report["valid"]:
+            return None, {"rendered": False, **report}
+        key = str(design["sequence"]).strip().lower()
+        nucleus = design.get("nucleus") or sequences.default_nucleus(key)
+        title = sequences.SEQUENCES[key].title
+        program = sequences._program_from_sequence(sequences.build_sequence(design))
+        if report["warnings"]:
+            info["warnings"] = report["warnings"]
+    else:
+        source = resolve_sequence_path(path)
+        nucleus = sequences.load_sequence_report(source)["summary"]["nucleus"]
+        title = source.name
+        program = sequences.load_program(source)
+        info["path"] = str(source)
+    trajectory, plot = kspace.kspace_trajectory_report(
+        program,
+        nucleus,
+        plane=plane,
+        frame=frame,
+        readouts=readouts,
+        imperfections=imperfections,
+        psf=psf,
+    )
+    png = kspace.render_kspace_png(trajectory, plot, title)
+    info.update({"rendered": True, **trajectory})
+    if png_filename is not None:
+        directory = output_directory()
+        directory.mkdir(parents=True, exist_ok=True)
+        target = directory / png_filename
+        target.write_bytes(png)
+        info["png_path"] = str(target)
+    return png, info
+
+
+def export_simulation_file(
+    path: str,
+    formats: Optional[List[str]] = None,
+    directory: Optional[str] = None,
+    base_name: Optional[str] = None,
+    paravision_version: Optional[str] = None,
+    method_name: Optional[str] = None,
+    anonymize: bool = False,
+    include_pools: bool = True,
+    include_phase: bool = True,
+    overwrite: bool = False,
+) -> Dict[str, Any]:
+    """Export a saved result into a folder of the output directory."""
+    from . import exports
+
+    source = resolve_result_path(path)
+    stem = source.name[: -len(".nc")]
+    folder = directory if directory is not None else f"{stem}_export"
+    if Path(folder).name != folder or folder in {"", ".", ".."}:
+        raise ValueError("directory must be a bare folder name without '/'")
+    target = output_directory() / folder
+    name = base_name if base_name is not None else stem
+    if Path(name).name != name or name in {"", ".", ".."}:
+        raise ValueError("base_name must be a bare name without '/'")
+    if target.resolve() == source.parent.resolve() and name == stem:
+        raise ValueError(
+            "the export would overwrite the result itself; choose another "
+            "directory or base_name"
+        )
+    return {
+        "path": str(source),
+        **exports.export_result(
+            source,
+            target,
+            base_name=name,
+            formats=formats or ["netcdf", "notebook"],
+            paravision_version=paravision_version,
+            method_name=method_name,
+            anonymize=anonymize,
+            include_pools=include_pools,
+            include_phase=include_phase,
+            overwrite=overwrite,
+        ),
+    }
+
+
+def resolve_project_path(path: str) -> Path:
+    candidate = Path(path).expanduser()
+    if not candidate.is_absolute():
+        candidate = output_directory() / candidate
+    if not candidate.name.lower().endswith(".blochproj"):
+        raise ValueError("GUI projects end in .blochproj")
+    if not candidate.is_file():
+        raise ValueError(f"{candidate} does not exist")
+    return candidate
+
+
+def load_project_file(
+    path: str, extract_result: Optional[str] = None, overwrite: bool = False
+) -> Dict[str, Any]:
+    """What a GUI project holds; optionally its stored result as a .nc."""
+    from . import projects
+
+    source = resolve_project_path(path)
+    target = None
+    if extract_result is not None:
+        target = output_directory() / _bare_name(extract_result, ".nc")
+        if target.exists() and not overwrite:
+            raise ValueError(f"{target} exists; pass overwrite=true to replace it")
+    report = projects.project_report(source)
+    if target is not None:
+        report["extracted"] = projects.extract_result(source, target)
+    return report
 
 
 def _image_class():
@@ -1127,6 +1281,25 @@ def build_server():
         return sequences.load_sequence_report(resolve_sequence_path(path))
 
     @tool()
+    def load_project(
+        path: str, extract_result: Optional[str] = None, overwrite: bool = False
+    ) -> Dict[str, Any]:
+        """Open a GUI project (.blochproj; bare name: output directory, else
+        absolute path) and say what it holds: the phantom (summary, and the
+        editable design for mouse and designer phantoms), the stored
+        sequence (summary of TR/TE/FOV/matrix/flip, the GUI sequence and its
+        form settings), B1 maps, the stored result and simulate_options
+        (time step, spoiler, noise) that match the project.
+        Every tool that takes phantom_path or sequence_path accepts the
+        project itself, so check_study / simulate / render_sequence /
+        point_spread_function work on its phantom and sequence directly.
+        extract_result="name.nc" writes the stored result into the output
+        directory for render_simulation, analyze_simulation and
+        export_simulation. The GUI form is not a sequence design: to change
+        the sequence, rebuild it with default_sequence from gui_settings."""
+        return load_project_file(path, extract_result, overwrite)
+
+    @tool()
     def render_sequence(
         design: Optional[Dict[str, Any]] = None,
         path: Optional[str] = None,
@@ -1146,6 +1319,82 @@ def build_server():
         if png is None:
             return text
         return [_image_class()(data=png, format="png"), text]
+
+    @tool()
+    def render_kspace(
+        design: Optional[Dict[str, Any]] = None,
+        path: Optional[str] = None,
+        plane: Optional[str] = None,
+        frame: Optional[int] = None,
+        readouts: Optional[List[int]] = None,
+        imperfections: Optional[Dict[str, Any]] = None,
+        psf: Optional[bool] = None,
+        png_filename: Optional[str] = None,
+    ):
+        """k-space trajectory of a sequence (design, or a .seq/.blochproj
+        path), integrated from every excitation as the GUI's k-Space tab.
+        Plots the paths of the shown readouts in a plane ("xy", "xz", "yz";
+        default: the two axes with the largest extent) coloured first→last,
+        the nominal k_max = matrix/(2 FOV) box, the gradients around the
+        first shown readout and, when computed, the sampling PSF (dB).
+        Shows frame 0 of the detected image by default; frame=i or
+        readouts=[first, last] (1-based) pick others. Returns the detected
+        acquisition (kind, frames, FOV, matrix), RF pulse roles, readout
+        shape (cartesian_line/radial/spiral/...), samples, dwell, k-centre
+        time after excitation, max |k| against nominal (coverage), peak
+        gradient and slew, and the sampling PSF peak (non-Cartesian: largest
+        gap per FOV, alias-free FOV). psf: null = when <= 40000 samples.
+        imperfections {delay_s: [x,y,z], scale: [x,y,z], eddy_amplitudes,
+        eddy_time_constants_s} overlays the ideal path dashed and reports
+        the largest deviation in k-space cells."""
+        png, info = render_kspace_file(
+            design, path, plane, frame, readouts, imperfections, psf, png_filename
+        )
+        text = json.dumps(info, indent=1)
+        if png is None:
+            return text
+        return [_image_class()(data=png, format="png"), text]
+
+    @tool()
+    def export_simulation(
+        path: str,
+        formats: Optional[List[str]] = None,
+        directory: Optional[str] = None,
+        base_name: Optional[str] = None,
+        paravision_version: Optional[str] = None,
+        method_name: Optional[str] = None,
+        anonymize: bool = False,
+        include_pools: bool = True,
+        include_phase: bool = True,
+        overwrite: bool = False,
+    ) -> Dict[str, Any]:
+        """Export a simulation result (.nc from simulate or load_project) as
+        the GUI's Export dialog: formats from netcdf, notebook (Jupyter
+        notebook that loads the NetCDF), hdf5, npz, bruker (ParaVision study
+        with method, acqp, fid/rawdata and 2dseq), dicom (one file per
+        image), nifti (+ JSON sidecar); default netcdf + notebook. Writes
+        into directory (a folder of the output directory, default
+        <result>_export) with base_name (default the result name). bruker:
+        paravision_version "7.0.0" (default), "6.0.1", "5.1" or "360.3.6";
+        method_name overrides the method chosen from the acquisition
+        (Bruker:FLASH/EPI/MGE/CSI/SPIRAL/NSPECT). Each bruker export adds a new
+        timestamped study folder. dicom/nifti need a
+        reconstructable image (Cartesian, spiral, radial or CSI).
+        include_pools adds one series per metabolite pool, include_phase
+        phase images. Returns the written paths, the Bruker method and
+        warnings."""
+        return export_simulation_file(
+            path,
+            formats,
+            directory,
+            base_name,
+            paravision_version,
+            method_name,
+            anonymize,
+            include_pools,
+            include_phase,
+            overwrite,
+        )
 
     @tool()
     def check_study(

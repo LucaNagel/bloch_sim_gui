@@ -1068,10 +1068,28 @@ def write_sequence_files(design: Mapping[str, Any], seq_path: Path) -> Path:
 
 
 def load_sequence_report(seq_path: Path) -> Dict[str, Any]:
-    """Summary of a ``.seq`` file and, when saved by the API, its design."""
-    from ..sequence.pulseq import load_pulseq
+    """Summary of a ``.seq`` file and, when saved by the API, its design.
 
-    program = load_pulseq(seq_path)
+    A GUI project (``.blochproj``) gives the sequence program stored in it.
+    """
+    program = load_program(seq_path)
+    if str(seq_path).lower().endswith(".blochproj"):
+        from .projects import load_project_nucleus
+
+        definitions = dict(program.metadata.get("definitions", {}) or {})
+        summary = summarize_program(
+            program, definitions, load_project_nucleus(seq_path)
+        )
+        summary.pop("_warnings", None)
+        return {
+            "path": str(seq_path),
+            "summary": summary,
+            "editable": False,
+            "design": None,
+            "note": "The sequence program stored in a GUI project; load_project "
+            "shows its GUI settings. To change it, start from default_sequence "
+            "and rebuild.",
+        }
     definitions = dict(program.metadata.get("definitions", {}) or {})
     design = None
     sidecar = design_path_for(seq_path)
@@ -1097,6 +1115,11 @@ def load_sequence_report(seq_path: Path) -> Dict[str, Any]:
 
 
 def load_program(seq_path: Path):
+    """Sequence program of a ``.seq`` file or a GUI project."""
+    if str(seq_path).lower().endswith(".blochproj"):
+        from .projects import load_project_program
+
+        return load_project_program(seq_path)
     from ..sequence.pulseq import load_pulseq
 
     return load_pulseq(seq_path)
