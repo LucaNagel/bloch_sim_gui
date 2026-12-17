@@ -38,6 +38,7 @@ _INTERNAL_DYNAMIC_KERNELS = (
     "optimized",
     "native_parallel",
     "native_serial",
+    "metal",
     "reference",
 )
 
@@ -3029,6 +3030,51 @@ def _spin_major_kernel():
     return run_spin_major_chunk, int(TILE_SPINS)
 
 
+def _dynamic_metal_module():
+    """Return the compiled dynamic Metal module if an Apple Metal GPU is available."""
+    try:
+        from . import dynamic_metal_cy
+    except (ImportError, OSError):
+        return None
+    if getattr(dynamic_metal_cy, "API_VERSION", None) != 1:
+        return None
+    try:
+        if not dynamic_metal_cy.is_metal_available():
+            return None
+    except Exception:
+        return None
+    return dynamic_metal_cy
+
+
+def _metal_propagator_columns(track_concentration, has_sources, concentration_sources):
+    block = 4 if track_concentration else 3
+    excess = 3 if has_sources else 0
+    return (
+        2 * block
+        + excess
+        + (3 if (has_sources and track_concentration and concentration_sources) else 0)
+    )
+
+
+def _metal_propagator_values(
+    npools, track_concentration, has_sources, concentration_sources
+):
+    block = 4 if track_concentration else 3
+    excess = 3 if has_sources else 0
+    n_cols = _metal_propagator_columns(
+        track_concentration, has_sources, concentration_sources
+    )
+    v0 = sum(4 if (track_concentration and c == 3) else 3 for c in range(block))
+    v0 += sum(
+        4 if (track_concentration and c >= 2 * block + excess) else 3
+        for c in range(2 * block, n_cols)
+    )
+    vp = sum(
+        4 if (track_concentration and c == 7) else 3 for c in range(block, 2 * block)
+    )
+    return v0 + (npools - 1) * (vp + v0)
+
+
 def _spin_major_fallback_reason(
     *,
     requested,
@@ -3861,7 +3907,7 @@ def _simulate_dynamic_sequence_block(
     if sequence_kernel not in _INTERNAL_DYNAMIC_KERNELS:
         raise ValueError(
             "sequence_kernel must be 'optimized', 'reference', 'native_serial', "
-            "or 'native_parallel'"
+            "'native_parallel', or 'metal'"
         )
     real_dtype = np.dtype(np.float64)
     checkpoint_dtype = np.dtype(
@@ -3888,6 +3934,12 @@ def _simulate_dynamic_sequence_block(
         _spin_major_rf_propagator_budget_bytes = int(memory_budget_bytes) // 8
     native_spin_major_chunk = None
     native_spin_major_tile_spins = 0
+    dynamic_metal_mod = None
+    if sequence_kernel == "metal":
+        dynamic_metal_mod = _dynamic_metal_module()
+        if dynamic_metal_mod is None:
+            native_fallback_reason = "dynamic Apple Metal GPU backend is unavailable"
+            sequence_kernel = "native_parallel"
     if native_spin_major_requested and sequence_kernel in {
         "native_serial",
         "native_parallel",
@@ -4210,14 +4262,20 @@ def _simulate_dynamic_sequence_block(
             )
     transverse_state = (
         np.asarray(state[:, :, 0] + 1j * state[:, :, 1], dtype=complex_dtype)
-        if sequence_kernel in {"optimized", "native_serial", "native_parallel"}
+        if sequence_kernel in {"optimized", "native_serial", "native_parallel", "metal"}
         else None
     )
     native_spin_major_fallback_reason = None
-    if sequence_kernel in {"native_serial", "native_parallel"}:
+    if sequence_kernel in {"native_serial", "native_parallel", "metal"}:
         native_spin_major_fallback_reason = _spin_major_fallback_reason(
-            requested=native_spin_major_requested,
-            available=native_spin_major_chunk is not None,
+            requested=(
+                True if sequence_kernel == "metal" else native_spin_major_requested
+            ),
+            available=(
+                dynamic_metal_mod is not None
+                if sequence_kernel == "metal"
+                else native_spin_major_chunk is not None
+            ),
             phantom=phantom,
             real_dtype=real_dtype,
             spatial_tx=spatial_tx_active,
@@ -4225,7 +4283,7 @@ def _simulate_dynamic_sequence_block(
         )
     native_spin_major_limits = None
     if (
-        sequence_kernel in {"native_serial", "native_parallel"}
+        sequence_kernel in {"native_serial", "native_parallel", "metal"}
         and native_spin_major_fallback_reason is None
     ):
         native_spin_major_limits = _spin_major_slice_plan(
@@ -4236,9 +4294,10 @@ def _simulate_dynamic_sequence_block(
             spatial_inflow_active,
         )
     native_spin_major_enabled = bool(
-        sequence_kernel in {"native_serial", "native_parallel"}
+        sequence_kernel in {"native_serial", "native_parallel", "metal"}
         and native_spin_major_fallback_reason is None
     )
+    use_metal_dynamic = bool(sequence_kernel == "metal" and native_spin_major_enabled)
     if getattr(phantom, "requires_spin_major", False) and not native_spin_major_enabled:
         raise _SpinMajorRequired(
             native_spin_major_fallback_reason
@@ -4258,7 +4317,7 @@ def _simulate_dynamic_sequence_block(
                 else f" (spin-major: {native_spin_major_fallback_reason})"
             )
         )
-    if sequence_kernel in {"native_serial", "native_parallel"} and (
+    if sequence_kernel in {"native_serial", "native_parallel", "metal"} and (
         not native_spin_major_enabled
     ):
         # Without the spin-major executor the plan runs on the NumPy kernel.
@@ -4527,6 +4586,8 @@ def _simulate_dynamic_sequence_block(
     native_spin_major_threads = 0
     native_spin_major_table_s = 0.0
     native_spin_major_kernel_s = 0.0
+    metal_gpu_s = 0.0
+    metal_device_metadata = None
     rf_propagator_metadata = {
         "native_spin_major_rf_propagator_enabled": False,
         "native_spin_major_rf_propagator_fallback_reason": None,
@@ -4553,24 +4614,41 @@ def _simulate_dynamic_sequence_block(
                 "native_spin_major_rf_propagator_fallback_reason"
             ] = "disabled by request"
             return None, None
-        from .dynamic_spin_major_cy import propagator_columns, propagator_values
-
         track_concentration = concentration_state is not None
-        values = propagator_values(
-            phantom.n_species, track_concentration, source_mode != 2, source_mode == 0
-        )
-        tiles = -(-n_simulated_spins // native_spin_major_tile_spins)
-        entry_shape = (tiles, values, native_spin_major_tile_spins)
+        if use_metal_dynamic:
+            values = _metal_propagator_values(
+                phantom.n_species,
+                track_concentration,
+                source_mode != 2,
+                source_mode == 0,
+            )
+            columns = _metal_propagator_columns(
+                track_concentration, source_mode != 2, source_mode == 0
+            )
+            entry_bytes = int(n_simulated_spins * values * 4)
+        else:
+            from .dynamic_spin_major_cy import propagator_columns, propagator_values
+
+            values = propagator_values(
+                phantom.n_species,
+                track_concentration,
+                source_mode != 2,
+                source_mode == 0,
+            )
+            columns = propagator_columns(
+                track_concentration, source_mode != 2, source_mode == 0
+            )
+            tiles = -(-n_simulated_spins // native_spin_major_tile_spins)
+            entry_shape = (tiles, values, native_spin_major_tile_spins)
+            entry_bytes = int(np.prod(entry_shape)) * 8
         plan, reason = _spin_major_rf_propagator_plan(
             execution_plan,
             native_rf_hz,
             source_mode=source_mode,
             equilibrium=equilibrium,
             track_concentration=track_concentration,
-            columns=propagator_columns(
-                track_concentration, source_mode != 2, source_mode == 0
-            ),
-            entry_bytes=int(np.prod(entry_shape)) * 8,
+            columns=columns,
+            entry_bytes=entry_bytes,
             budget_bytes=_spin_major_rf_propagator_budget_bytes,
             spatial_sources=spatial_inflow_active,
             relaxation_rows=contrast_interval_row,
@@ -4580,7 +4658,12 @@ def _simulate_dynamic_sequence_block(
                 "native_spin_major_rf_propagator_fallback_reason"
             ] = reason
             return None, None
-        propagators = np.empty((plan.capacity,) + entry_shape, dtype=np.float64)
+        if use_metal_dynamic:
+            propagators = None
+            propagator_bytes = int(plan.capacity * entry_bytes)
+        else:
+            propagators = np.empty((plan.capacity,) + entry_shape, dtype=np.float64)
+            propagator_bytes = int(propagators.nbytes)
         rf_propagator_metadata.update(
             {
                 "native_spin_major_rf_propagator_enabled": True,
@@ -4595,7 +4678,7 @@ def _simulate_dynamic_sequence_block(
                     rf_segments - int(plan.first.size)
                 ),
                 "native_spin_major_rf_propagator_rotated_applications": plan.rotated,
-                "native_spin_major_rf_propagator_bytes": int(propagators.nbytes),
+                "native_spin_major_rf_propagator_bytes": propagator_bytes,
             }
         )
         return plan, propagators
@@ -4605,6 +4688,7 @@ def _simulate_dynamic_sequence_block(
         nonlocal native_spin_major_chunks, native_spin_major_intervals
         nonlocal native_spin_major_threads
         nonlocal native_spin_major_table_s, native_spin_major_kernel_s
+        nonlocal metal_gpu_s, metal_device_metadata
         if not native_spin_major_enabled:
             return False
 
@@ -4738,6 +4822,38 @@ def _simulate_dynamic_sequence_block(
         stepwise_tiles = 0
         first_interval = 0
         slice_interval_limit = interval_limit
+        metal_session = None
+        if use_metal_dynamic:
+            metal_device_metadata = dict(dynamic_metal_mod.metal_device_info() or {})
+            session_kwargs = dict(
+                positions_m=spin_arguments["positions_m"],
+                b0_hz=spin_arguments["b0_hz"],
+                pool_b0_hz=spin_arguments["pool_b0_hz"],
+                conversion=spin_arguments["conversion"],
+                delivery=spin_arguments["delivery"],
+                rx_sensitivities=spin_arguments["rx_sensitivities"],
+                signal_weights=spin_arguments["signal_weights"],
+                transverse_state=spin_arguments["transverse_state"],
+                state=spin_arguments["state"],
+                concentration_state=spin_arguments["concentration_state"],
+                r1=spin_arguments["r1"],
+                t2_s=spin_arguments["t2_s"],
+                pool_offset_hz=spin_arguments["pool_offset_hz"],
+                equilibrium=spin_arguments["equilibrium"],
+                ideal_crush=spin_arguments["ideal_crush"],
+                concentration_sources=spin_arguments["concentration_sources"],
+                n_propagators=0 if rf_plan is None else int(rf_plan.capacity),
+                tx_sensitivity=spin_arguments["tx_sensitivity"],
+                washout_loss=spin_arguments.get("washout_loss"),
+                washout_compartment=spin_arguments.get("washout_compartment"),
+                relaxation_compartment=spin_arguments.get("relaxation_compartment"),
+                relaxation_table=spin_arguments.get("relaxation_table"),
+                relaxation_group=spin_arguments.get("relaxation_group"),
+                relaxation_groups=spin_arguments.get("relaxation_groups"),
+                spin_equilibrium=spin_arguments.get("spin_equilibrium"),
+                **spatial_arguments,
+            )
+            metal_session = dynamic_metal_mod.MetalDynamicSession(**session_kwargs)
         if progress_callback is not None:
             # Slice sizes do not change results, so progress reporting can use
             # finer slices. The measured run rate starts after table setup.
@@ -4746,105 +4862,140 @@ def _simulate_dynamic_sequence_block(
                 interval_limit,
                 -(-interval_count // _SPIN_MAJOR_PROGRESS_LEAD_DIVISOR),
             )
-        while first_interval < interval_count:
-            if cancel_callback is not None and cancel_callback():
-                raise RuntimeError("sequence simulation cancelled")
-            table_started = perf_counter()
-            end_interval = _spin_major_slice_end(
-                first_interval,
-                interval_count,
-                adc_states,
-                adc_limit,
-                slice_interval_limit,
-                *((None, None) if rf_plan is None else (rf_plan.first, rf_plan.end)),
-                **checkpoint_bound,
-            )
-            segments = (
-                {}
-                if rf_plan is None
-                else _spin_major_rf_slice(
-                    rf_plan, propagators, first_interval, end_interval
+        try:
+            while first_interval < interval_count:
+                if cancel_callback is not None and cancel_callback():
+                    raise RuntimeError("sequence simulation cancelled")
+                table_started = perf_counter()
+                end_interval = _spin_major_slice_end(
+                    first_interval,
+                    interval_count,
+                    adc_states,
+                    adc_limit,
+                    slice_interval_limit,
+                    *(
+                        (None, None)
+                        if rf_plan is None
+                        else (rf_plan.first, rf_plan.end)
+                    ),
+                    **checkpoint_bound,
                 )
-            )
-            tables = _spin_major_plan_slice(
-                execution_plan,
-                native_rf_hz,
-                first_interval,
-                end_interval,
-                source_mode=source_mode,
-                equilibrium=equilibrium,
-                rf_cache=rf_cache,
-                spatial_inflow=bool(spatial_arguments),
-                relaxation_rows=contrast_interval_row,
-            )
-            if washout_compartment is not None:
-                interval_slice = slice(first_interval, end_interval)
-                (
-                    tables["interval_washout"],
-                    tables["washout_table"],
-                ) = washout.source_gain_table(
-                    execution_plan.interval_start_s[interval_slice],
-                    execution_plan.interval_mid_s[interval_slice],
-                    execution_plan.interval_end_s[interval_slice],
-                    concentration_state is not None,
-                )
-            adc_first = tables.pop("adc_first_payload")
-            adc_count = tables.pop("adc_count")
-            if staged_checkpoints:
-                actions = slice(
-                    int(tables["action_offsets"][0]),
-                    int(tables["action_offsets"][-1]),
-                )
-                slice_checkpoints = checkpoint_actions[actions]
-                stored = execution_plan.action_payload_indices[actions][
-                    slice_checkpoints
-                ]
-                stored_payloads = np.unique(stored)
-                action_payloads[actions][slice_checkpoints] = np.searchsorted(
-                    stored_payloads, stored
-                )
-                if staging.shape[0] < stored_payloads.size:
-                    staging = np.empty(
-                        (stored_payloads.size, phantom.n_species, n_simulated_spins, 3)
+                segments = (
+                    {}
+                    if rf_plan is None
+                    else _spin_major_rf_slice(
+                        rf_plan, propagators, first_interval, end_interval
                     )
-                spin_arguments["checkpoint_states"] = staging[: stored_payloads.size]
-            adc_signal = np.zeros(
-                (phantom.n_species, n_rx_coils, adc_count), dtype=np.complex128
-            )
-            kernel_started = perf_counter()
-            native_spin_major_table_s += kernel_started - table_started
-            chunk_build_seconds, chunk_stepwise_tiles = native_spin_major_chunk(
-                **tables,
-                **spin_arguments,
-                **segments,
-                adc_first_payload=adc_first,
-                adc_signal=adc_signal,
-            )
-            build_seconds += chunk_build_seconds
-            stepwise_tiles += chunk_stepwise_tiles
-            native_spin_major_kernel_s += perf_counter() - kernel_started
-            if staged_checkpoints and stored_payloads.size:
-                checkpoint_states[stored_payloads] = staging[: stored_payloads.size]
-            if adc_count:
-                payloads = slice(adc_first, adc_first + adc_count)
-                received = adc_signal * signal_scale * adc_demodulation[payloads]
-                if n_rx_coils == 1:
-                    signal_target[:, payloads] = received[:, 0, :]
+                )
+                tables = _spin_major_plan_slice(
+                    execution_plan,
+                    native_rf_hz,
+                    first_interval,
+                    end_interval,
+                    source_mode=source_mode,
+                    equilibrium=equilibrium,
+                    rf_cache=rf_cache,
+                    spatial_inflow=bool(spatial_arguments),
+                    relaxation_rows=contrast_interval_row,
+                )
+                if washout_compartment is not None:
+                    interval_slice = slice(first_interval, end_interval)
+                    (
+                        tables["interval_washout"],
+                        tables["washout_table"],
+                    ) = washout.source_gain_table(
+                        execution_plan.interval_start_s[interval_slice],
+                        execution_plan.interval_mid_s[interval_slice],
+                        execution_plan.interval_end_s[interval_slice],
+                        concentration_state is not None,
+                    )
+                adc_first = tables.pop("adc_first_payload")
+                adc_count = tables.pop("adc_count")
+                if staged_checkpoints:
+                    actions = slice(
+                        int(tables["action_offsets"][0]),
+                        int(tables["action_offsets"][-1]),
+                    )
+                    slice_checkpoints = checkpoint_actions[actions]
+                    stored = execution_plan.action_payload_indices[actions][
+                        slice_checkpoints
+                    ]
+                    stored_payloads = np.unique(stored)
+                    action_payloads[actions][slice_checkpoints] = np.searchsorted(
+                        stored_payloads, stored
+                    )
+                    if staging.shape[0] < stored_payloads.size:
+                        staging = np.empty(
+                            (
+                                stored_payloads.size,
+                                phantom.n_species,
+                                n_simulated_spins,
+                                3,
+                            )
+                        )
+                    spin_arguments["checkpoint_states"] = staging[
+                        : stored_payloads.size
+                    ]
+                adc_signal = np.zeros(
+                    (phantom.n_species, n_rx_coils, adc_count), dtype=np.complex128
+                )
+                kernel_started = perf_counter()
+                native_spin_major_table_s += kernel_started - table_started
+                if use_metal_dynamic:
+                    metal_segments = {
+                        key: val
+                        for key, val in segments.items()
+                        if key != "propagators"
+                    }
+                    chunk_build_seconds, chunk_stepwise_tiles = metal_session.run_chunk(
+                        **tables,
+                        **metal_segments,
+                        action_kinds=spin_arguments["action_kinds"],
+                        action_payloads=spin_arguments["action_payloads"],
+                        checkpoint_states=spin_arguments["checkpoint_states"],
+                        relaxation_table=spin_arguments.get("relaxation_table"),
+                        adc_first_payload=adc_first,
+                        adc_signal=adc_signal,
+                    )
                 else:
-                    signal_target[:, :, payloads] = received
-            native_spin_major_chunks += 1
-            native_spin_major_intervals += end_interval - first_interval
-            first_interval = end_interval
-            if progress_callback is not None:
-                progress_callback(end_interval, interval_count)
-                slice_interval_limit = min(
-                    interval_limit,
-                    -(-interval_count // _SPIN_MAJOR_PROGRESS_DIVISOR),
-                )
-            if preview_callback is not None:
-                preview_callback(
-                    end_interval / interval_count, combined_signal_snapshot()
-                )
+                    chunk_build_seconds, chunk_stepwise_tiles = native_spin_major_chunk(
+                        **tables,
+                        **spin_arguments,
+                        **segments,
+                        adc_first_payload=adc_first,
+                        adc_signal=adc_signal,
+                    )
+                build_seconds += chunk_build_seconds
+                stepwise_tiles += chunk_stepwise_tiles
+                native_spin_major_kernel_s += perf_counter() - kernel_started
+                if staged_checkpoints and stored_payloads.size:
+                    checkpoint_states[stored_payloads] = staging[: stored_payloads.size]
+                if adc_count:
+                    payloads = slice(adc_first, adc_first + adc_count)
+                    received = adc_signal * signal_scale * adc_demodulation[payloads]
+                    if n_rx_coils == 1:
+                        signal_target[:, payloads] = received[:, 0, :]
+                    else:
+                        signal_target[:, :, payloads] = received
+                native_spin_major_chunks += 1
+                native_spin_major_intervals += end_interval - first_interval
+                first_interval = end_interval
+                if progress_callback is not None:
+                    progress_callback(end_interval, interval_count)
+                    slice_interval_limit = min(
+                        interval_limit,
+                        -(-interval_count // _SPIN_MAJOR_PROGRESS_DIVISOR),
+                    )
+                if preview_callback is not None:
+                    preview_callback(
+                        end_interval / interval_count, combined_signal_snapshot()
+                    )
+            if use_metal_dynamic:
+                metal_session.sync_state(transverse_state, state, concentration_state)
+                metal_gpu_s = metal_session.gpu_seconds
+        finally:
+            if metal_session is not None:
+                metal_session.close()
         # The executor sums build time over threads; report wall-clock share.
         rf_propagator_stats["native_spin_major_rf_propagator_build_s"] = (
             build_seconds / worker_threads
@@ -4857,11 +5008,21 @@ def _simulate_dynamic_sequence_block(
 
     native_spin_major_executed = execute_native_spin_major()
     if status_callback is not None and native_spin_major_executed:
-        status_callback(
-            "Executed dynamic free evolution, RF, ADC, crushers, and "
-            f"checkpoints in {native_spin_major_chunks:,} bounded native plan "
-            f"slice(s), spin-major with {native_spin_major_threads} thread(s)."
-        )
+        if use_metal_dynamic:
+            dev_name = (metal_device_metadata or {}).get(
+                "device_name", "Apple Metal GPU"
+            )
+            status_callback(
+                "Executed dynamic free evolution, RF, ADC, crushers, and "
+                f"checkpoints in {native_spin_major_chunks:,} bounded slice(s) "
+                f"on {dev_name} ({metal_gpu_s * 1e3:.1f} ms GPU)."
+            )
+        else:
+            status_callback(
+                "Executed dynamic free evolution, RF, ADC, crushers, and "
+                f"checkpoints in {native_spin_major_chunks:,} bounded native plan "
+                f"slice(s), spin-major with {native_spin_major_threads} thread(s)."
+            )
 
     contrast_rate_cache = {}
     interval_start = 0.0
@@ -5281,6 +5442,7 @@ def _simulate_dynamic_sequence_block(
         "native_spin_major_chunks": native_spin_major_chunks,
         "native_spin_major_intervals": native_spin_major_intervals,
         "native_spin_major_parent_blocks": int(native_spin_major_executed),
+        "metal_gpu_s": float(metal_gpu_s),
         **rf_propagator_stats,
     }
     if _block_result_mode == "minimal":
@@ -5396,8 +5558,12 @@ def _simulate_dynamic_sequence_block(
             "sequence_kernel": sequence_kernel,
             "requested_sequence_kernel": requested_sequence_kernel,
             "numerical_contract": (
-                "float64-close" if native_spin_major_executed else "bitwise"
+                "mixed-ds"
+                if use_metal_dynamic
+                else ("float64-close" if native_spin_major_executed else "bitwise")
             ),
+            "metal_gpu_s": float(metal_gpu_s) if use_metal_dynamic else None,
+            "metal_device": metal_device_metadata if use_metal_dynamic else None,
             "native_fallback_reason": native_fallback_reason,
             "native_parallel_threads": (
                 native_threads if sequence_kernel == "native_parallel" else 1
@@ -5661,10 +5827,19 @@ def _simulate_dynamic_sequence_single_source(
     # one ADC row per block instead of one per parent voxel.
     spin_major_planned = False
     spin_major_unplanned_reason = None
-    if sequence_kernel in {"native_serial", "native_parallel"}:
+    if sequence_kernel in {"native_serial", "native_parallel", "metal"}:
+        metal_ok = _dynamic_metal_module() is not None
         spin_major_unplanned_reason = _spin_major_fallback_reason(
-            requested=_spin_major_requested(block_options.get("_native_spin_major")),
-            available=_spin_major_kernel() is not None,
+            requested=(
+                True
+                if sequence_kernel == "metal"
+                else _spin_major_requested(block_options.get("_native_spin_major"))
+            ),
+            available=(
+                metal_ok
+                if sequence_kernel == "metal"
+                else _spin_major_kernel() is not None
+            ),
             phantom=phantom,
             real_dtype=real_dtype,
             spatial_tx=global_tx_classification == "spatial",
@@ -5774,7 +5949,7 @@ def _simulate_dynamic_sequence_single_source(
         if parent_voxel_chunk_size is None
         else min(parent_count, parent_voxel_chunk_size)
     )
-    native_expanded_spin_limit = 131072
+    native_expanded_spin_limit = 524288 if sequence_kernel == "metal" else 131072
     native_parent_limit = max(1, native_expanded_spin_limit // max(1, spins_per_parent))
     chunk_parent_count = max(
         1,
@@ -5881,6 +6056,7 @@ def _simulate_dynamic_sequence_single_source(
         "native_spin_major_rf_propagator_stepwise_tiles": 0,
         "native_spin_major_rf_propagator_bytes": 0,
         "native_spin_major_rf_propagator_build_s": 0.0,
+        "metal_gpu_s": 0.0,
     }
     completed_parents = 0
     if progress_callback is not None:
@@ -5964,7 +6140,16 @@ def _simulate_dynamic_sequence_single_source(
             "dynamic_parent_work_bytes_estimate": int(per_parent_work_bytes),
             "dynamic_block_work_bytes_estimate": int(per_block_work_bytes),
             "dynamic_memory_reserve_bytes": int(reserve_bytes),
-            "numerical_contract": "float64-close",
+            "numerical_contract": (
+                "mixed-ds"
+                if metadata.get("sequence_kernel") == "metal"
+                else "float64-close"
+            ),
+            "metal_gpu_s": (
+                float(aggregate_stats["metal_gpu_s"])
+                if metadata.get("sequence_kernel") == "metal"
+                else None
+            ),
         }
     )
     if contrast_kernel_fallback is not None:
@@ -6095,7 +6280,11 @@ def _independent_pool_passes(phantom: DynamicSpectralPhantom, sequence_kernel):
     too_many_pools = phantom.n_species > _SPIN_MAJOR_MAX_POOLS
     if phantom.contrast_relaxation is not None:
         return None if populated == [0] and not too_many_pools else populated
-    if too_many_pools and sequence_kernel in {"native_serial", "native_parallel"}:
+    if too_many_pools and sequence_kernel in {
+        "native_serial",
+        "native_parallel",
+        "metal",
+    }:
         return populated
     return None
 
@@ -6383,6 +6572,10 @@ def _run_dynamic_sequence_passes(program, phantom: DynamicSpectralPhantom, kwarg
     metadata = dict(primary.metadata)
     metadata["colabelled_pools"] = list(colabelled)
     metadata["colabelled_superposition_passes"] = len(sources)
+    if metadata.get("metal_gpu_s") is not None:
+        metadata["metal_gpu_s"] = float(
+            sum(float(r.metadata.get("metal_gpu_s") or 0.0) for r in results)
+        )
     metadata["colabelled_pass_metadata"] = [
         {
             "source_pool": name,

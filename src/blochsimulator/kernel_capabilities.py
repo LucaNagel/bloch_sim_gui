@@ -52,13 +52,14 @@ SEQUENCE_KERNEL_NAMES = _KernelNames(
     KERNEL_ALIASES["sequence"],
 )
 DYNAMIC_KERNEL_NAMES = _KernelNames(
-    ("production", "numpy", "reference"), KERNEL_ALIASES["dynamic"]
+    ("production", "metal", "numpy", "reference"), KERNEL_ALIASES["dynamic"]
 )
 # The dynamic production kernel with one thread is the former native_serial.
 _DYNAMIC_INTERNAL = {
     "production": "native_parallel",
     "native_parallel": "native_parallel",
     "native_serial": "native_serial",
+    "metal": "metal",
     "numpy": "optimized",
     "optimized": "optimized",
     "reference": "reference",
@@ -66,13 +67,14 @@ _DYNAMIC_INTERNAL = {
 _DYNAMIC_PUBLIC = {
     "native_parallel": "production",
     "native_serial": "production",
+    "metal": "metal",
     "optimized": "numpy",
     "reference": "reference",
 }
 # The settings dialog offers only these choices; the first one is the default.
 # The remaining kernels stay available from Python for benchmarks and validation.
 GUI_SEQUENCE_KERNEL_NAMES = ("production", "metal", "cpu_fast", "strict_reference")
-GUI_DYNAMIC_KERNEL_NAMES = ("production",)
+GUI_DYNAMIC_KERNEL_NAMES = ("production", "metal")
 GUI_KERNEL_NAMES = {
     "sequence": GUI_SEQUENCE_KERNEL_NAMES,
     "dynamic": GUI_DYNAMIC_KERNEL_NAMES,
@@ -254,6 +256,26 @@ def detect_kernel_capabilities() -> dict[str, dict[str, KernelCapability]]:
             metal_available = False
             metal_reason = f"Metal probe failed: {exc}"
 
+    dyn_metal_ext_available, dyn_metal_reason, dyn_metal_module = _extension_status(
+        "blochsimulator.dynamic_metal_cy",
+        ("is_metal_available", "metal_device_info", "MetalDynamicSession"),
+    )
+    dyn_metal_available = False
+    dyn_metal_details = {}
+    if dyn_metal_ext_available:
+        try:
+            dyn_metal_available = bool(dyn_metal_module.is_metal_available())
+            if dyn_metal_available:
+                dyn_metal_details = dict(dyn_metal_module.metal_device_info() or {})
+                dyn_metal_details["max_pools"] = int(
+                    getattr(dyn_metal_module, "MAX_POOLS", 6)
+                )
+            else:
+                dyn_metal_reason = "no Apple Metal GPU device detected"
+        except Exception as exc:
+            dyn_metal_available = False
+            dyn_metal_reason = f"Dynamic Metal probe failed: {exc}"
+
     sequence = {
         # Production needs the strict extension for its fallback.
         "production": KernelCapability(
@@ -300,6 +322,15 @@ def detect_kernel_capabilities() -> dict[str, dict[str, KernelCapability]]:
             reason=spin_reason,
             numerical_contract="float64-close",
             details=dynamic_details,
+        ),
+        "metal": KernelCapability(
+            "dynamic",
+            "metal",
+            dyn_metal_available,
+            fallback_supported=spin_available,
+            reason=dyn_metal_reason,
+            numerical_contract="mixed-ds",
+            details=dyn_metal_details,
         ),
         "numpy": KernelCapability(
             "dynamic",

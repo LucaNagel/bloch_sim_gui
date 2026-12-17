@@ -62,6 +62,10 @@ def test_kernel_capabilities_report_contract_fallback_and_plan_coverage():
     assert native.details["spin_major"]
     assert native.details["spin_major_spatial_tx"]
 
+    dyn_metal = capabilities["dynamic"]["metal"]
+    assert dyn_metal.numerical_contract == "mixed-ds"
+    assert dyn_metal.fallback_supported
+
 
 def test_kernel_capability_metadata_is_json_serializable():
     metadata = kernel_capability_metadata()
@@ -98,7 +102,7 @@ def test_persisted_kernel_resolution_keeps_safe_fallback_only(monkeypatch):
 def test_gui_kernel_lists_are_api_subsets_with_cpu_defaults():
     assert GUI_KERNEL_NAMES == {
         "sequence": ("production", "metal", "cpu_fast", "strict_reference"),
-        "dynamic": ("production",),
+        "dynamic": ("production", "metal"),
     }
     assert set(GUI_KERNEL_NAMES["sequence"]) <= set(SEQUENCE_KERNEL_NAMES)
     assert set(GUI_KERNEL_NAMES["dynamic"]) <= set(DYNAMIC_KERNEL_NAMES)
@@ -184,7 +188,7 @@ def test_kernel_name_lists_accept_old_names_in_membership_tests():
         "cpu_fast",
         "metal",
     )
-    assert tuple(DYNAMIC_KERNEL_NAMES) == ("production", "numpy", "reference")
+    assert tuple(DYNAMIC_KERNEL_NAMES) == ("production", "metal", "numpy", "reference")
     assert "optimized" in SEQUENCE_KERNEL_NAMES
     for name in ("optimized", "native_serial", "native_parallel"):
         assert name in DYNAMIC_KERNEL_NAMES

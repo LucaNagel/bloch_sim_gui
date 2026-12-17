@@ -61,7 +61,10 @@ class SettingsDialog(QDialog):
         ("Fast CPU SIMD (fast, FP32)", "cpu_fast"),
     )
     SEQUENCE_KERNEL_EXTRAS = (("Strict reference (validation)", "strict_reference"),)
-    DYNAMIC_SEQUENCE_KERNELS = (("Production (recommended)", "production"),)
+    DYNAMIC_SEQUENCE_KERNELS = (
+        ("Production (recommended)", "production"),
+        ("Apple Metal GPU (fast, mixed-DS)", "metal"),
+    )
     DYNAMIC_SEQUENCE_KERNEL_EXTRAS = ()
     SEQUENCE_KERNEL_TOOLTIPS = {
         "production": (
@@ -97,6 +100,15 @@ class SettingsDialog(QDialog):
             "transmit sensitivity and inflow, and automatically enables multiple CPU "
             "workers. Unsupported cases fall back safely to the compiled "
             "interval-wise path or to NumPy."
+        ),
+        "metal": (
+            "Native Apple Silicon GPU backend for multi-pool dynamic phantoms "
+            "(1-6 pools, including MousePerfusionPhantom, spatial arrival delays, "
+            "washout, contrast relaxation, spatial Tx, multi-coil Rx, and GPU-cached "
+            "RF propagators). Uses mixed double-single phase and longitudinal "
+            "arithmetic (typical NRMSE < 1e-4 vs Float64) with zero-atomic "
+            "deterministic reduction. Falls back safely to CPU Production when "
+            "no Metal GPU is present."
         ),
     }
     SEQUENCE_TIMESTEP_PRESETS = SEQUENCE_TIMESTEP_PRESETS

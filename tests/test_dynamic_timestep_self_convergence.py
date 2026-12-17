@@ -182,7 +182,15 @@ def _assert_second_order(errors):
     np.testing.assert_allclose(ratios, EXPECTED_RATIOS, rtol=0.05)
 
 
-@pytest.mark.parametrize("kernel", GUI_DYNAMIC_KERNEL_NAMES)
+# Asymptotic 1e-7 / 1 us self-convergence tests require IEEE-754 float64
+# precision (float32 GPU backends hit their ~1e-4 rounding floor across 4000
+# 1 us steps when T1 = 30 s).
+FP64_GUI_DYNAMIC_KERNEL_NAMES = tuple(
+    name for name in GUI_DYNAMIC_KERNEL_NAMES if name != "metal"
+)
+
+
+@pytest.mark.parametrize("kernel", FP64_GUI_DYNAMIC_KERNEL_NAMES)
 def test_second_order_with_exchange_inflow_and_washout(kernel):
     program = _slice_train()
     phantom = _phantom()
@@ -212,7 +220,7 @@ def test_second_order_with_exchange_inflow_and_washout(kernel):
     _assert_second_order(final_errors)
 
 
-@pytest.mark.parametrize("kernel", GUI_DYNAMIC_KERNEL_NAMES)
+@pytest.mark.parametrize("kernel", FP64_GUI_DYNAMIC_KERNEL_NAMES)
 def test_exchange_and_inflow_splitting_error_is_second_order(kernel):
     """On resonance the RF rotation is exact per step.
 
@@ -237,3 +245,23 @@ def test_exchange_and_inflow_splitting_error_is_second_order(kernel):
     assert relaxation_only[0] < 1e-7
     assert coupled[0] > 100.0 * relaxation_only[0]
     _assert_second_order(coupled)
+
+
+def test_metal_agrees_with_production_with_exchange_inflow_and_washout():
+    """Verify the FP32 Metal dynamic kernel matches FP64 production on the
+    coupled exchange + inflow + co-labelled + washout slice train."""
+    from blochsimulator.kernel_capabilities import detect_kernel_capabilities
+
+    if not detect_kernel_capabilities()["dynamic"]["metal"].available:
+        pytest.skip("Apple Metal dynamic kernel not available")
+
+    program = _slice_train()
+    phantom = _phantom()
+    ref = _run("production", phantom, program, STEPS_S[0])
+    gpu = _run("metal", phantom, program, STEPS_S[0])
+    ref_sig = np.asarray(ref.signal).ravel()
+    gpu_sig = np.asarray(gpu.signal).ravel()
+    ref_fin = np.asarray(ref.final_pool_magnetization)
+    gpu_fin = np.asarray(gpu.final_pool_magnetization)
+    assert np.abs(gpu_sig - ref_sig).max() / np.abs(ref_sig).max() < 5e-4
+    assert np.abs(gpu_fin - ref_fin).max() / np.abs(ref_fin).max() < 5e-4

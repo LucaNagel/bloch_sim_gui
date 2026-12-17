@@ -168,6 +168,19 @@ if is_mac and not is_emscripten:
             language="c",
         )
     )
+    extensions.append(
+        Extension(
+            "blochsimulator.dynamic_metal_cy",
+            sources=[
+                "src/blochsimulator/dynamic_metal_wrapper.pyx",
+                "src/blochsimulator/bloch_dynamic_metal.m",
+            ],
+            include_dirs=["src/blochsimulator"],
+            extra_compile_args=["-O3", "-fobjc-arc"],
+            extra_link_args=["-framework", "Metal", "-framework", "Foundation"],
+            language="c",
+        )
+    )
 
 
 # Custom build command to lazy-import numpy
