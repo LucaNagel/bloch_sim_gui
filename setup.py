@@ -96,6 +96,13 @@ else:
     ] + arch_flags
     strict_link_args = ["-fopenmp", "-lm"]
 
+fast_cpu_compile_args = list(extra_compile_args)
+fast_cpu_link_args = list(extra_link_args)
+fast_cpu_macros = list(define_macros)
+if is_mac:
+    fast_cpu_macros.append(("BLOCH_USE_ACCELERATE", "1"))
+    fast_cpu_link_args.extend(["-framework", "Accelerate"])
+
 # Define extension without numpy include first (added in CustomBuildExt)
 extensions = [
     Extension(
@@ -133,7 +140,34 @@ extensions = [
         extra_link_args=strict_link_args,
         language="c",
     ),
+    Extension(
+        "blochsimulator.fast_cpu_cy",
+        sources=[
+            "src/blochsimulator/fast_cpu_wrapper.pyx",
+            "src/blochsimulator/bloch_fast_cpu.c",
+        ],
+        include_dirs=["src/blochsimulator"],
+        define_macros=fast_cpu_macros,
+        extra_compile_args=fast_cpu_compile_args,
+        extra_link_args=fast_cpu_link_args,
+        language="c",
+    ),
 ]
+
+if is_mac and not is_emscripten:
+    extensions.append(
+        Extension(
+            "blochsimulator.metal_backend_cy",
+            sources=[
+                "src/blochsimulator/metal_wrapper.pyx",
+                "src/blochsimulator/bloch_metal.m",
+            ],
+            include_dirs=["src/blochsimulator"],
+            extra_compile_args=["-O3", "-fobjc-arc"],
+            extra_link_args=["-framework", "Metal", "-framework", "Foundation"],
+            language="c",
+        )
+    )
 
 
 # Custom build command to lazy-import numpy

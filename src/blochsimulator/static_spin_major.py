@@ -298,6 +298,8 @@ def run_static_components(
     preview_callback=None,
     cancel_callback=None,
     status_callback=None,
+    _compiled=None,
+    _sequence_compile_s=0.0,
 ):
     """Run static ``(name, Phantom)`` components on the spin-major executor.
 
@@ -411,6 +413,19 @@ def run_static_components(
                 values = values[0]
             preview_callback(float(fraction), np.array(values, copy=True))
 
+    if _compiled is None:
+        from time import perf_counter
+        from .sequence import SequenceCompiler
+
+        compile_started = perf_counter()
+        _compiled = SequenceCompiler().compile(
+            program,
+            checkpoints_s=checkpoints_s,
+            simulation_timestep_s=simulation_timestep_s,
+            status_callback=status_callback,
+        )
+        _sequence_compile_s = perf_counter() - compile_started
+
     kwargs = dict(
         checkpoints_s=checkpoints_s,
         progress_callback=progress_callback,
@@ -426,6 +441,8 @@ def run_static_components(
         spin_sampling=spin_sampling,
         spoiler_mode=spoiler_mode,
         checkpoint_dtype=checkpoint_dtype,
+        _compiled=_compiled,
+        _sequence_compile_s=_sequence_compile_s,
     )
     try:
         runs = _run_superposed_passes(

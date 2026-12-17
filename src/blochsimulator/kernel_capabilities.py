@@ -48,7 +48,8 @@ class _KernelNames(tuple):
 # to strict_reference (the no-fast-math C kernel) for objects it cannot run;
 # the physical static reference is sequence.reference (no kernel name).
 SEQUENCE_KERNEL_NAMES = _KernelNames(
-    ("production", "strict_reference"), KERNEL_ALIASES["sequence"]
+    ("production", "strict_reference", "cpu_fast", "metal"),
+    KERNEL_ALIASES["sequence"],
 )
 DYNAMIC_KERNEL_NAMES = _KernelNames(
     ("production", "numpy", "reference"), KERNEL_ALIASES["dynamic"]
@@ -70,7 +71,7 @@ _DYNAMIC_PUBLIC = {
 }
 # The settings dialog offers only these choices; the first one is the default.
 # The remaining kernels stay available from Python for benchmarks and validation.
-GUI_SEQUENCE_KERNEL_NAMES = ("production", "strict_reference")
+GUI_SEQUENCE_KERNEL_NAMES = ("production", "metal", "cpu_fast", "strict_reference")
 GUI_DYNAMIC_KERNEL_NAMES = ("production",)
 GUI_KERNEL_NAMES = {
     "sequence": GUI_SEQUENCE_KERNEL_NAMES,
@@ -233,6 +234,26 @@ def detect_kernel_capabilities() -> dict[str, dict[str, KernelCapability]]:
         ),
     }
 
+    fast_cpu_available, fast_cpu_reason, _ = _extension_status(
+        "blochsimulator.fast_cpu_cy", ("run_fast_cpu_bytecode",)
+    )
+    metal_ext_available, metal_reason, metal_module = _extension_status(
+        "blochsimulator.metal_backend_cy",
+        ("is_metal_available", "metal_device_info", "run_metal_bytecode"),
+    )
+    metal_available = False
+    metal_details = {}
+    if metal_ext_available:
+        try:
+            metal_available = bool(metal_module.is_metal_available())
+            if metal_available:
+                metal_details = dict(metal_module.metal_device_info() or {})
+            else:
+                metal_reason = "no Apple Metal GPU device detected"
+        except Exception as exc:
+            metal_available = False
+            metal_reason = f"Metal probe failed: {exc}"
+
     sequence = {
         # Production needs the strict extension for its fallback.
         "production": KernelCapability(
@@ -250,6 +271,24 @@ def detect_kernel_capabilities() -> dict[str, dict[str, KernelCapability]]:
             strict_available,
             reason=strict_reason,
             numerical_contract="strict-float64",
+        ),
+        "cpu_fast": KernelCapability(
+            "sequence",
+            "cpu_fast",
+            fast_cpu_available,
+            fallback_supported=False,
+            reason=fast_cpu_reason,
+            numerical_contract="fast-fp32",
+            details={"bytecode": fast_cpu_available},
+        ),
+        "metal": KernelCapability(
+            "sequence",
+            "metal",
+            metal_available,
+            fallback_supported=fast_cpu_available,
+            reason=metal_reason,
+            numerical_contract="mixed-ds",
+            details=metal_details,
         ),
     }
     dynamic = {

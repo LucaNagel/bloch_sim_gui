@@ -17,6 +17,7 @@ from .acquisition import (
     infer_spiral_acquisition,
     make_cartesian_epi,
 )
+from .bytecode import SequenceBytecode, compile_bytecode
 from .compiler import CompiledSequence, SequenceCompiler, declares_ideal_spoilers
 from .measured_fid import (
     AmplitudeEstimate,
@@ -461,5 +462,7 @@ __all__ = [
     "WANG_REFERENCE_DOI",
     "save_scanner_parameters",
     "save_scanner_profiles",
+    "SequenceBytecode",
+    "compile_bytecode",
     "resolve_encoding_frame",
 ]

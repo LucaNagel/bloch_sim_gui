@@ -673,15 +673,21 @@ def test_settings_dialog_groups_kernel_extras_and_has_english_tooltips(tmp_path)
     sequence = dialog.sequence_kernel_combo
     assert offered(sequence) == GUI_KERNEL_NAMES["sequence"]
     sequence_production = sequence.findData("production")
+    sequence_metal = sequence.findData("metal")
+    sequence_cpu_fast = sequence.findData("cpu_fast")
     sequence_strict_reference = sequence.findData("strict_reference")
     assert sequence.itemText(sequence_production) == "Production (recommended)"
+    assert sequence.itemText(sequence_metal) == "Apple Metal GPU (fast, mixed-DS)"
+    assert sequence.itemText(sequence_cpu_fast) == "Fast CPU SIMD (fast, FP32)"
     assert (
         sequence.itemText(sequence_strict_reference) == "Strict reference (validation)"
     )
-    assert sequence_strict_reference > sequence_production + 1
+    assert sequence_strict_reference > sequence_cpu_fast + 1
     assert "ordinary Bloch simulations" in sequence.itemData(
         sequence_production, Qt.ToolTipRole
     )
+    assert "Metal" in sequence.itemData(sequence_metal, Qt.ToolTipRole)
+    assert "SIMD" in sequence.itemData(sequence_cpu_fast, Qt.ToolTipRole)
     strict_tooltip = sequence.itemData(sequence_strict_reference, Qt.ToolTipRole)
     assert "fast-math" in strict_tooltip
     assert "Gold reference" in strict_tooltip

@@ -5510,6 +5510,8 @@ _PRIVATE_BLOCK_OPTIONS = frozenset(
         "_native_spin_major_rf_cache",
         "_spin_major_rf_propagator_budget_bytes",
         "_voxel_indices",
+        "_compiled",
+        "_sequence_compile_s",
     }
 )
 
@@ -5602,15 +5604,22 @@ def _simulate_dynamic_sequence_single_source(
             raise ValueError("parent_voxel_chunk_size must be a positive integer")
         parent_voxel_chunk_size = int(parent_voxel_chunk_size)
 
-    compile_started = perf_counter()
-    compiled = SequenceCompiler().compile(
-        program,
-        checkpoints_s=checkpoints_s,
-        extra_boundaries_s=phantom.dynamic_breakpoints_s(program.duration_s),
-        simulation_timestep_s=simulation_timestep_s,
-        status_callback=status_callback,
-    )
-    sequence_compile_s = perf_counter() - compile_started
+    precompiled = block_options.pop("_compiled", None)
+    precompiled_s = float(block_options.pop("_sequence_compile_s", 0.0))
+    dynamic_breakpoints = phantom.dynamic_breakpoints_s(program.duration_s)
+    if precompiled is not None and len(dynamic_breakpoints) == 0:
+        compiled = precompiled
+        sequence_compile_s = precompiled_s
+    else:
+        compile_started = perf_counter()
+        compiled = SequenceCompiler().compile(
+            program,
+            checkpoints_s=checkpoints_s,
+            extra_boundaries_s=dynamic_breakpoints,
+            simulation_timestep_s=simulation_timestep_s,
+            status_callback=status_callback,
+        )
+        sequence_compile_s = perf_counter() - compile_started
     plan_started = perf_counter()
     execution_plan = build_dynamic_execution_plan(compiled, phantom)
     execution_plan_build_s = perf_counter() - plan_started

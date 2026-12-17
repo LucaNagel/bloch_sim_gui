@@ -55,7 +55,11 @@ class SettingsDialog(QDialog):
     # Offered kernels must match GUI_*_KERNEL_NAMES in kernel_capabilities.py.
     # Other kernels (dynamic "numpy" and "reference") remain available from
     # Python for benchmarks and validation.
-    SEQUENCE_KERNELS = (("Production (recommended)", "production"),)
+    SEQUENCE_KERNELS = (
+        ("Production (recommended)", "production"),
+        ("Apple Metal GPU (fast, mixed-DS)", "metal"),
+        ("Fast CPU SIMD (fast, FP32)", "cpu_fast"),
+    )
     SEQUENCE_KERNEL_EXTRAS = (("Strict reference (validation)", "strict_reference"),)
     DYNAMIC_SEQUENCE_KERNELS = (("Production (recommended)", "production"),)
     DYNAMIC_SEQUENCE_KERNEL_EXTRAS = ()
@@ -65,6 +69,18 @@ class SettingsDialog(QDialog):
             "spin-major executor that also runs dynamic phantoms, with multiple "
             "CPU workers. Objects it cannot run fall back to Strict reference "
             "with a warning."
+        ),
+        "metal": (
+            "Native Apple Silicon GPU backend using compact sequence bytecode, "
+            "zero-atomic deterministic reduction, and mixed double-single phase "
+            "arithmetic (typical NRMSE < 1e-4 vs Float64). Supports continuous "
+            "T1/T2 maps without group batching. Falls back safely to Fast CPU "
+            "SIMD when no Metal GPU is present."
+        ),
+        "cpu_fast": (
+            "Accelerated multi-threaded CPU SIMD bytecode kernel with vectorized "
+            "trigonometric/exponential evaluation, readout phasor recurrence, "
+            "and direct per-spin T1/T2 support (typical NRMSE < 1e-4 vs Float64)."
         ),
         "strict_reference": (
             "Validation option. Uses a separately compiled Float64 C kernel "
@@ -115,7 +131,11 @@ class SettingsDialog(QDialog):
                 continue
             tooltip = str(combo.itemData(index, Qt.ToolTipRole) or "").rstrip()
             if capability.available:
-                status = "Current capability: available in this installation."
+                device_name = (capability.details or {}).get("device_name")
+                if device_name:
+                    status = f"Current capability: available ({device_name})."
+                else:
+                    status = "Current capability: available in this installation."
             elif capability.fallback_supported:
                 status = (
                     "Current accelerator capability: unavailable"

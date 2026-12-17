@@ -18649,6 +18649,8 @@ class SequenceSimulationWidget(QWidget):
         metadata = dict(metadata or {})
         kernel_labels = {
             "production": "Production",
+            "metal": "Apple Metal GPU",
+            "cpu_fast": "Fast CPU SIMD",
             "numpy": "NumPy",
             "reference": "Reference",
             "strict_reference": "Strict reference",
@@ -18662,6 +18664,8 @@ class SequenceSimulationWidget(QWidget):
             "bitwise": "bitwise contract",
             "float64-close": "tight Float64 contract",
             "strict-float64": "strict Float64 contract",
+            "mixed-ds": "mixed double-single contract",
+            "fast-fp32": "fast Float32 contract",
             "legacy-fast-math": "Float64 with fast-math (standard C build)",
         }
 
@@ -18682,16 +18686,29 @@ class SequenceSimulationWidget(QWidget):
             message = f"Simulation complete — used {actual_label}"
 
         details = []
-        effective_threads = metadata.get("effective_threads")
-        if effective_threads is None:
-            effective_threads = metadata.get("native_parallel_threads")
-        try:
-            effective_threads = int(effective_threads)
-        except (TypeError, ValueError):
-            effective_threads = 0
-        if effective_threads > 0:
-            suffix = "thread" if effective_threads == 1 else "threads"
-            details.append(f"{effective_threads} CPU {suffix}")
+        metal_device = metadata.get("metal_device")
+        metal_gpu_s = metadata.get("metal_gpu_s")
+        if actual == "metal":
+            dev_name = (
+                metal_device.get("device_name")
+                if isinstance(metal_device, dict)
+                else None
+            )
+            if dev_name and metal_gpu_s is not None:
+                details.append(f"{dev_name} ({float(metal_gpu_s) * 1e3:.1f} ms GPU)")
+            elif dev_name:
+                details.append(str(dev_name))
+        else:
+            effective_threads = metadata.get("effective_threads")
+            if effective_threads is None:
+                effective_threads = metadata.get("native_parallel_threads")
+            try:
+                effective_threads = int(effective_threads)
+            except (TypeError, ValueError):
+                effective_threads = 0
+            if effective_threads > 0:
+                suffix = "thread" if effective_threads == 1 else "threads"
+                details.append(f"{effective_threads} CPU {suffix}")
 
         contract = str(metadata.get("numerical_contract") or "").strip()
         if contract:
@@ -18701,8 +18718,10 @@ class SequenceSimulationWidget(QWidget):
             model = str(metadata.get("native_full_plan_model") or "").replace("-", " ")
             details.append(f"complete native plan{f' ({model})' if model else ''}")
 
-        fallback_reason = metadata.get("native_fallback_reason") or metadata.get(
-            "fallback_reason"
+        fallback_reason = (
+            metadata.get("native_fallback_reason")
+            or metadata.get("fast_backend_fallback_reason")
+            or metadata.get("fallback_reason")
         )
         if metadata.get("contrast_kernel_fallback_from"):
             contrast_reason = metadata.get("contrast_kernel_fallback_reason")

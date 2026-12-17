@@ -289,6 +289,33 @@ class SequenceCompiler:
             )
             rf = rf_integrals / dt
             gradients = gradient_integrals / dt[:, None]
+            # Snap uniform ADC dwell intervals (outside RF frames) to the exact
+            # dwell_s when absolute boundary subtraction introduced only ULP
+            # rounding noise. This prevents identical readout intervals at
+            # different absolute times from producing dozens of spurious dt_s
+            # groups that thrash coefficient caches.
+            if program.adc_events:
+                adc_tol = self._time_tolerance(program.duration_s)
+                for event in program.adc_events:
+                    if event.num_samples < 2:
+                        continue
+                    dwell = float(event.dwell_s)
+                    first_s = self._nearest_boundary(boundaries, event.start_s, adc_tol)
+                    last_s = self._nearest_boundary(boundaries, event.end_s, adc_tol)
+                    if (
+                        first_s is not None
+                        and last_s is not None
+                        and last_s - first_s == event.num_samples - 1
+                    ):
+                        sl = slice(first_s, last_s)
+                        if np.all(frame_of_interval[sl] < 0) and np.all(
+                            np.abs(dt[sl] - dwell) <= adc_tol
+                        ):
+                            half_d = dwell * 0.5
+                            dt[sl] = dwell
+                            interval_half[sl, 0] = half_d
+                            interval_half[sl, 1] = half_d
+                            interval_mid[sl] = starts[sl] + half_d
 
         status(f"Finalizing {dt.size:,} compiled intervals…")
         adc_states = self._times_to_state_indices(boundaries, adc_times)
@@ -664,8 +691,22 @@ class SequenceCompiler:
         boundaries[np.abs(boundaries) < tolerance] = 0.0
         boundaries[np.abs(boundaries - duration) < tolerance] = duration
         boundaries = boundaries[(boundaries >= 0) & (boundaries <= duration)]
-        if boundaries.size == 0:
+        if boundaries.size <= 1:
             return boundaries
+        diffs = np.diff(boundaries)
+        # Fast vectorized path when no two consecutive boundaries fall within
+        # tolerance of each other (or when duplicates are exact zeros with all
+        # non-zero steps strictly above tolerance).
+        if not np.any((diffs > 0.0) & (diffs <= tolerance)):
+            keep = np.empty(boundaries.size, dtype=bool)
+            keep[0] = True
+            keep[1:] = diffs > 0.0
+            result = boundaries[keep]
+            if boundaries[-1] == duration:
+                result[-1] = duration
+            return result
+        # General anchor-grouping fallback (preserves exact legacy chaining
+        # semantics when multiple distinct values cluster within tolerance).
         coalesced = [float(boundaries[0])]
         group_anchor = float(boundaries[0])
         for value in boundaries[1:]:
@@ -942,27 +983,34 @@ class SequenceCompiler:
 
     @staticmethod
     def _adc_samples(events: Tuple[ADCEvent, ...]) -> Tuple[np.ndarray, np.ndarray]:
-        samples = []
-        order = 0
+        if not events:
+            return np.zeros(0, dtype=float), np.zeros(0, dtype=np.complex128)
+        time_chunks = []
+        demod_chunks = []
         for event in events:
-            for time_value in event.sample_times_s:
-                relative_time = time_value - event.start_s
-                receiver_phase = (
-                    event.phase_offset_rad
-                    + 2 * np.pi * event.frequency_offset_hz * relative_time
-                )
-                # The simulator reports transverse magnetization as Mx+iMy.
-                # With its Bloch sign convention a positive off-resonance
-                # evolves with negative complex phase, so a positive receiver
-                # frequency/phase is removed by multiplication with +i*phase.
-                # Using the opposite sign doubles the phase ramp and turns RF
-                # phase cycling or receiver offsets into Cartesian shifts.
-                samples.append((float(time_value), order, np.exp(1j * receiver_phase)))
-                order += 1
-        samples.sort(key=lambda item: (item[0], item[1]))
-        return (
-            np.asarray([item[0] for item in samples], dtype=float),
-            np.asarray([item[2] for item in samples], dtype=np.complex128),
+            times = event.sample_times_s
+            relative_time = times - event.start_s
+            receiver_phase = (
+                event.phase_offset_rad
+                + 2.0 * np.pi * event.frequency_offset_hz * relative_time
+            )
+            # The simulator reports transverse magnetization as Mx+iMy.
+            # With its Bloch sign convention a positive off-resonance
+            # evolves with negative complex phase, so a positive receiver
+            # frequency/phase is removed by multiplication with +i*phase.
+            # Using the opposite sign doubles the phase ramp and turns RF
+            # phase cycling or receiver offsets into Cartesian shifts.
+            time_chunks.append(times)
+            demod_chunks.append(np.exp(1j * receiver_phase))
+        all_times = np.concatenate(time_chunks)
+        all_demod = np.concatenate(demod_chunks)
+        # Stable sort preserves original event/sample order for equal times.
+        if all_times.size > 1 and np.any(all_times[1:] < all_times[:-1]):
+            order = np.argsort(all_times, kind="mergesort")
+            all_times = all_times[order]
+            all_demod = all_demod[order]
+        return np.ascontiguousarray(all_times, dtype=float), np.ascontiguousarray(
+            all_demod, dtype=np.complex128
         )
 
     @staticmethod

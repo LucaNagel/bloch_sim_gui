@@ -46,6 +46,15 @@ def test_kernel_capabilities_report_contract_fallback_and_plan_coverage():
     # The fast-math kernel was removed; its name is an alias of production.
     assert "legacy" not in capabilities["sequence"]
 
+    fast_cpu = capabilities["sequence"]["cpu_fast"]
+    assert fast_cpu.available
+    assert fast_cpu.numerical_contract == "fast-fp32"
+    assert fast_cpu.details["bytecode"]
+
+    metal = capabilities["sequence"]["metal"]
+    assert metal.numerical_contract == "mixed-ds"
+    assert metal.fallback_supported
+
     native = capabilities["dynamic"]["production"]
     assert native.available
     assert native.fallback_supported
@@ -88,7 +97,7 @@ def test_persisted_kernel_resolution_keeps_safe_fallback_only(monkeypatch):
 
 def test_gui_kernel_lists_are_api_subsets_with_cpu_defaults():
     assert GUI_KERNEL_NAMES == {
-        "sequence": ("production", "strict_reference"),
+        "sequence": ("production", "metal", "cpu_fast", "strict_reference"),
         "dynamic": ("production",),
     }
     assert set(GUI_KERNEL_NAMES["sequence"]) <= set(SEQUENCE_KERNEL_NAMES)
@@ -169,7 +178,12 @@ def test_dynamic_fallback_reads_old_and_new_metadata():
 def test_kernel_name_lists_accept_old_names_in_membership_tests():
     # Scripts such as benchmarks/benchmark_kernels.py filter old names with
     # ``in``; iteration still yields only the public names.
-    assert tuple(SEQUENCE_KERNEL_NAMES) == ("production", "strict_reference")
+    assert tuple(SEQUENCE_KERNEL_NAMES) == (
+        "production",
+        "strict_reference",
+        "cpu_fast",
+        "metal",
+    )
     assert tuple(DYNAMIC_KERNEL_NAMES) == ("production", "numpy", "reference")
     assert "optimized" in SEQUENCE_KERNEL_NAMES
     for name in ("optimized", "native_serial", "native_parallel"):

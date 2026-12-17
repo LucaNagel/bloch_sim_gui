@@ -2528,6 +2528,7 @@ class BlochSimulator:
         spoiler_mode: str = "ideal",
         checkpoint_dtype=None,
         equilibrium_mz=None,
+        precision: Optional[str] = None,
         _static_spin_major: Optional[bool] = None,
         _static_spin_major_output=None,
     ):
@@ -2603,12 +2604,16 @@ class BlochSimulator:
                 "explicit spin positions"
             )
 
+        from time import perf_counter
+
+        compile_started = perf_counter()
         compiled = SequenceCompiler().compile(
             program,
             checkpoints_s=checkpoints_s,
             simulation_timestep_s=simulation_timestep_s,
             status_callback=status_callback,
         )
+        sequence_compile_s = perf_counter() - compile_started
         if status_callback is not None:
             status_callback(
                 f"Compiled {compiled.n_intervals:,} intervals and "
@@ -2683,6 +2688,27 @@ class BlochSimulator:
         if _static_spin_major_output is not None:
             # One component of a spectral spin-major run.
             static_output, static_metadata = _static_spin_major_output
+        elif selected_kernel in {"cpu_fast", "metal"}:
+            from .sequence.fast_runner import run_fast_sequence_backend
+
+            static_output, static_metadata = run_fast_sequence_backend(
+                compiled,
+                phantom,
+                props,
+                backend=selected_kernel,
+                precision=precision,
+                signal_weighting=signal_weighting,
+                equilibrium_active=equilibrium_active,
+                sampling=sampling,
+                spoiler_mode=spoiler_mode,
+                checkpoint_dtype=checkpoint_dtype,
+                num_threads=native_threads,
+                sequence_compile_s=sequence_compile_s,
+                progress_callback=progress_callback,
+                preview_callback=preview_callback,
+                cancel_callback=cancel_callback,
+                status_callback=status_callback,
+            )
         elif _use_static_spin_major(selected_kernel, _static_spin_major):
             static_outputs, static_metadata = self._run_static_spin_major(
                 program,
@@ -2699,6 +2725,8 @@ class BlochSimulator:
                 preview_callback=preview_callback,
                 cancel_callback=cancel_callback,
                 status_callback=status_callback,
+                _compiled=compiled,
+                _sequence_compile_s=sequence_compile_s,
             )
             static_output = None if static_outputs is None else static_outputs[0]
 
