@@ -4292,8 +4292,11 @@ class SequenceSimulationWidget(QWidget):
         self.flash_auto_spoiler.setChecked(True)
         self.flash_auto_spoiler.setToolTip(
             "Choose the smallest through-slice and in-plane spoiler moments that "
-            "reach a first coherence null across the current phantom voxel. "
-            "Disable this option to edit both spoiler strengths manually."
+            "reach a first coherence null across the imaging voxel (or across "
+            "the phantom voxel when explicit gradient subvoxel sampling is "
+            "active), bounded by the configured spoiler duration and scanner "
+            "gradient limits. Disable this option to edit both spoiler "
+            "strengths manually."
         )
         self.flash_spoiler_cycles_per_slice = self._parameter_spin(
             0.0, 1000.0, 4.0, " cycles/slice"
@@ -11384,8 +11387,71 @@ class SequenceSimulationWidget(QWidget):
             physical_sizes["xyz".index(axis)] = size
         return tuple(float(value) for value in physical_sizes)
 
+    def _flash_hardware_spoiler_limits(self):
+        """Return hardware-feasible (slice_cycles, in_plane_cycles) for the
+        current FLASH spoiler duration, nucleus, and scanner gradient limits."""
+        nucleus = self.nucleus.currentText()
+        gamma_hz_per_t = float(
+            NUCLEUS_GAMMA_HZ_PER_T.get(nucleus, NUCLEUS_GAMMA_HZ_PER_T["H1"])
+        )
+        max_grad_hz_m = (
+            float(self.scanner_parameters.max_grad_mtm) * 1e-3 * gamma_hz_per_t
+        )
+        max_slew_hz_m_s = float(self.scanner_parameters.max_slew_tms) * gamma_hz_per_t
+        raster_s = max(float(self.scanner_parameters.grad_raster_time_s), 1e-7)
+        duration_s = max(
+            float(self.flash_spoiler_duration_ms.value()) / 1000.0, raster_s
+        )
+
+        if max_grad_hz_m <= 0.0 or max_slew_hz_m_s <= 0.0:
+            return float("inf"), float("inf")
+
+        ideal_rise_s = min(max_grad_hz_m / max_slew_hz_m_s, 0.5 * duration_s)
+        rise_s = math.ceil(ideal_rise_s / raster_s) * raster_s
+        if 2.0 * rise_s > duration_s:
+            rise_s = max(raster_s, math.floor(0.5 * duration_s / raster_s) * raster_s)
+        flat_s = max(0.0, duration_s - 2.0 * rise_s)
+        peak_grad = min(max_grad_hz_m, max_slew_hz_m_s * rise_s)
+        # Keep a 4% margin so Pulseq raster rounding never rejects the lobe.
+        max_area_hz_s_m = 0.96 * peak_grad * (flat_s + rise_s)
+
+        fov_read_m = self.flash_read_fov_mm.value() / 1000.0
+        n_read = self.flash_read_matrix.value()
+        fov_phase_m = self.flash_phase_fov_mm.value() / 1000.0
+        n_phase = self.flash_phase_matrix.value()
+        slice_thickness_m = self.flash_slice_thickness_mm.value() / 1000.0
+
+        read_voxel_m = fov_read_m / n_read
+        phase_voxel_m = fov_phase_m / n_phase
+        max_phase_rewind_area = (n_phase // 2) / fov_phase_m
+        read_rewind_area = 0.5 * n_read / fov_read_m
+
+        max_in_plane_read = max(
+            0.0, (max_area_hz_s_m + read_rewind_area) * read_voxel_m
+        )
+        max_in_plane_phase = max(
+            0.0, (max_area_hz_s_m - max_phase_rewind_area) * phase_voxel_m
+        )
+        max_in_plane_cycles = min(max_in_plane_read, max_in_plane_phase)
+        max_slice_cycles = max(0.0, max_area_hz_s_m * slice_thickness_m)
+        return max_slice_cycles, max_in_plane_cycles
+
     def _flash_auto_spoiler_values(self):
-        """Return first-null FLASH spoiler strengths for the current geometry."""
+        """Return first-null FLASH spoiler strengths for the current geometry.
+
+        When explicit gradient subvoxel sampling is active (``spoiler_mode ==
+        "gradient"`` with more than one spin per phantom voxel on at least one
+        axis), target the first coherence null across the phantom voxel.
+        Otherwise target the imaging voxel / slice directly (1 cycle per slice
+        and 1 cycle per imaging voxel) so refining the phantom grid does not
+        alter the FLASH sequence or exceed scanner gradient limits.
+        """
+        use_subvoxel_target = self.spoiler_mode == "gradient" and any(
+            int(count) > 1 for count in self.subvoxel_spin_counts
+        )
+        if not use_subvoxel_target:
+            return 1.0, 1.0
+
         voxel_sizes = np.asarray(self._flash_reference_voxel_sizes_m(), dtype=float)
         frame = self._two_dimensional_encoding_frame(self.FLASH_SOURCE)
         role_reference_sizes = {
@@ -11420,13 +11486,19 @@ class SequenceSimulationWidget(QWidget):
         if not self.flash_auto_spoiler.isChecked():
             return False
         slice_cycles, in_plane_cycles = self._flash_auto_spoiler_values()
+        max_slice_cycles, max_in_plane_cycles = self._flash_hardware_spoiler_limits()
         changed = False
         clipped = False
-        for control, value in (
-            (self.flash_spoiler_cycles_per_slice, slice_cycles),
-            (self.flash_spoiler_cycles_per_voxel, in_plane_cycles),
+        for control, value, hw_limit in (
+            (self.flash_spoiler_cycles_per_slice, slice_cycles, max_slice_cycles),
+            (
+                self.flash_spoiler_cycles_per_voxel,
+                in_plane_cycles,
+                max_in_plane_cycles,
+            ),
         ):
-            bounded = min(control.maximum(), max(control.minimum(), float(value)))
+            upper = min(control.maximum(), float(hw_limit))
+            bounded = min(upper, max(control.minimum(), float(value)))
             clipped = clipped or not np.isclose(
                 float(value), bounded, rtol=0.0, atol=5e-5
             )
@@ -11575,7 +11647,9 @@ class SequenceSimulationWidget(QWidget):
         if self.flash_auto_spoiler.isChecked() and getattr(
             self, "_flash_auto_spoiler_clipped", False
         ):
-            message += " Auto spoiler reached the control limit before its target."
+            message += (
+                " Auto spoiler reached the control or gradient limit before its target."
+            )
         elif self.flash_auto_spoiler.isChecked():
             message += " Auto spoiler targets the first coherence null."
         self._flash_spoiling_quality_rows = [

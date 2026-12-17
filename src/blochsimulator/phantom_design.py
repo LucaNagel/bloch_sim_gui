@@ -558,66 +558,280 @@ class PhantomDesign:
         With supersampling disabled this preserves the original boolean
         voxel-centre rasterization.  When enabled, every output voxel is sampled
         on a regular ``factor ** 3`` subvoxel grid and the samples are averaged.
-        The high-resolution grid is evaluated one offset at a time so a large
-        temporary volume is never allocated.
+        Voxels guaranteed to lie completely inside or outside the shape are
+        classified directly from exact interval bounds so supersampling only
+        evaluates boundary voxels, keeping memory bounded and large 3D grids
+        fast while producing the exact same result.
         """
         item.validate()
-        if not self.supersampling_enabled:
-            offsets = ((0.5, 0.5, 0.5),)
-        else:
-            factor = int(self.supersampling_factor)
-            subvoxel_centres = (np.arange(factor, dtype=float) + 0.5) / factor
-            offsets = (
-                (offset_x, offset_y, offset_z)
-                for offset_x in subvoxel_centres
-                for offset_y in subvoxel_centres
-                for offset_z in subvoxel_centres
-            )
-
+        grid = self.simulation_shape
+        nx, ny, nz = grid
         centre = np.asarray(item.center, dtype=float)
         fov = np.asarray(self.fov_m, dtype=float)
         angles = np.deg2rad(np.asarray(item.rotation_deg, dtype=float))
-        cx, cy, cz = np.cos(angles)
-        sx, sy, sz = np.sin(angles)
-        rotation_x = np.asarray(((1, 0, 0), (0, cx, -sx), (0, sx, cx)))
-        rotation_y = np.asarray(((cy, 0, sy), (0, 1, 0), (-sy, 0, cy)))
-        rotation_z = np.asarray(((cz, -sz, 0), (sz, cz, 0), (0, 0, 1)))
-        # R maps local coordinates to world coordinates.  Multiplication by R
-        # on row-vector world coordinates therefore applies the inverse R.T.
-        rotation = rotation_z @ rotation_y @ rotation_x
+        is_unrotated = bool(np.all(angles == 0.0))
+        if is_unrotated:
+            rotation = np.eye(3, dtype=float)
+        else:
+            cx, cy, cz = np.cos(angles)
+            sx, sy, sz = np.sin(angles)
+            rotation_x = np.asarray(((1, 0, 0), (0, cx, -sx), (0, sx, cx)))
+            rotation_y = np.asarray(((cy, 0, sy), (0, 1, 0), (-sy, 0, cy)))
+            rotation_z = np.asarray(((cz, -sz, 0), (sz, cz, 0), (0, 0, 1)))
+            # R maps local coordinates to world coordinates.  Multiplication by
+            # R on row-vector world coordinates therefore applies the inverse
+            # R.T.
+            rotation = rotation_z @ rotation_y @ rotation_x
         half_size = np.asarray(item.size, dtype=float) * fov / 2.0
-        coverage = np.zeros(self.simulation_shape, dtype=float)
-        for offset in offsets:
-            axes = [
-                (normalized - centre[axis]) * fov[axis]
-                for axis, normalized in enumerate(self._normalized_axes(offset))
-            ]
-            world_x = axes[0][:, None, None]
-            world_y = axes[1][None, :, None]
-            world_z = axes[2][None, None, :]
-            local = [
-                world_x * rotation[0, axis]
-                + world_y * rotation[1, axis]
-                + world_z * rotation[2, axis]
-                for axis in range(3)
-            ]
-            if item.kind == "box":
-                inside = (
-                    (np.abs(local[0]) <= half_size[0])
-                    & (np.abs(local[1]) <= half_size[1])
-                    & (np.abs(local[2]) <= half_size[2])
-                )
-            else:
-                radial = (local[0] / half_size[0]) ** 2 + (local[1] / half_size[1]) ** 2
-                if item.kind == "cylinder":
-                    inside = (radial <= 1.0) & (np.abs(local[2]) <= half_size[2])
-                else:
-                    inside = radial + (local[2] / half_size[2]) ** 2 <= 1.0
-            coverage += inside
+        inv_half = 1.0 / half_size
+
+        center_axes = [
+            (normalized - centre[axis]) * fov[axis]
+            for axis, normalized in enumerate(self._normalized_axes((0.5, 0.5, 0.5)))
+        ]
+        wx_1d, wy_1d, wz_1d = center_axes
 
         if not self.supersampling_enabled:
-            return coverage.astype(bool)
-        return coverage / float(int(self.supersampling_factor) ** 3)
+            mask = np.empty(grid, dtype=bool)
+            if is_unrotated:
+                x2 = (wx_1d * inv_half[0]) ** 2
+                y2 = (wy_1d * inv_half[1]) ** 2
+                z2 = (wz_1d * inv_half[2]) ** 2
+                if item.kind == "box":
+                    bx = np.abs(wx_1d) <= half_size[0]
+                    by = np.abs(wy_1d) <= half_size[1]
+                    bz = np.abs(wz_1d) <= half_size[2]
+                    mask[:] = bx[:, None, None] & by[None, :, None] & bz[None, None, :]
+                elif item.kind == "cylinder":
+                    radial_xy = (x2[:, None] + y2[None, :]) <= 1.0
+                    bz = np.abs(wz_1d) <= half_size[2]
+                    mask[:] = radial_xy[:, :, None] & bz[None, None, :]
+                else:
+                    xy2 = x2[:, None] + y2[None, :]
+                    for iz in range(nz):
+                        mask[:, :, iz] = (xy2 + z2[iz]) <= 1.0
+            else:
+                wx_col = wx_1d[:, None]
+                wy_row = wy_1d[None, :]
+                base0 = wx_col * rotation[0, 0] + wy_row * rotation[1, 0]
+                base1 = wx_col * rotation[0, 1] + wy_row * rotation[1, 1]
+                base2 = wx_col * rotation[0, 2] + wy_row * rotation[1, 2]
+                for iz in range(nz):
+                    wz = wz_1d[iz]
+                    l0 = base0 + wz * rotation[2, 0]
+                    l1 = base1 + wz * rotation[2, 1]
+                    l2 = base2 + wz * rotation[2, 2]
+                    if item.kind == "box":
+                        mask[:, :, iz] = (
+                            (np.abs(l0) <= half_size[0])
+                            & (np.abs(l1) <= half_size[1])
+                            & (np.abs(l2) <= half_size[2])
+                        )
+                    elif item.kind == "cylinder":
+                        mask[:, :, iz] = (
+                            (l0 * inv_half[0]) ** 2 + (l1 * inv_half[1]) ** 2 <= 1.0
+                        ) & (np.abs(l2) <= half_size[2])
+                    else:
+                        mask[:, :, iz] = (l0 * inv_half[0]) ** 2 + (
+                            l1 * inv_half[1]
+                        ) ** 2 + (l2 * inv_half[2]) ** 2 <= 1.0
+            return mask
+
+        factor = int(self.supersampling_factor)
+        subvoxel_centres = (np.arange(factor, dtype=float) + 0.5) / factor
+        subvoxel_deltas = subvoxel_centres - 0.5
+        region_fov = np.asarray(self.simulated_fov_m, dtype=float)
+        step = region_fov / np.asarray(grid, dtype=float)
+        # Exact conservative bound on local-coordinate excursion across all
+        # subvoxel samples within one voxel (with tiny FP safety margin).
+        dl = 0.5 * (np.abs(rotation).T @ step) * (1.0 + 1e-12) + 1e-15
+        du = dl * inv_half
+        inv_subvoxels = 1.0 / float(factor**3)
+        world_deltas = [subvoxel_deltas * step[axis] for axis in range(3)]
+
+        coverage = np.zeros(grid, dtype=float)
+
+        if is_unrotated and item.kind == "box":
+            # Axis-aligned box is completely separable along x, y, z.
+            axis_cov = []
+            for axis in range(3):
+                c = np.zeros(grid[axis], dtype=float)
+                w = center_axes[axis]
+                for dw in world_deltas[axis]:
+                    c += np.abs(w + dw) <= half_size[axis]
+                axis_cov.append(c / float(factor))
+            coverage[:] = (
+                axis_cov[0][:, None, None]
+                * axis_cov[1][None, :, None]
+                * axis_cov[2][None, None, :]
+            )
+            return coverage
+
+        if is_unrotated:
+            ux_1d = np.abs(wx_1d) * inv_half[0]
+            uy_1d = np.abs(wy_1d) * inv_half[1]
+            uz_1d = np.abs(wz_1d) * inv_half[2]
+            xy_max = (ux_1d + du[0])[:, None] ** 2 + (uy_1d + du[1])[None, :] ** 2
+            xy_min = (
+                np.maximum(0.0, ux_1d - du[0])[:, None] ** 2
+                + np.maximum(0.0, uy_1d - du[1])[None, :] ** 2
+            )
+            if item.kind == "cylinder":
+                # 2D radial coverage is identical across z; multiply by 1D z coverage.
+                z_cov = np.zeros(nz, dtype=float)
+                for dwz in world_deltas[2]:
+                    z_cov += np.abs(wz_1d + dwz) <= half_size[2]
+                z_cov /= float(factor)
+                if not np.any(z_cov > 0.0):
+                    return coverage
+                xy_cov = np.zeros((nx, ny), dtype=float)
+                inside_xy = xy_max <= 1.0
+                xy_cov[inside_xy] = 1.0
+                boundary_xy = (~inside_xy) & (xy_min <= 1.0)
+                bi, bj = np.nonzero(boundary_xy)
+                if bi.size:
+                    bx = wx_1d[bi]
+                    by = wy_1d[bj]
+                    counts = np.zeros(bi.size, dtype=np.int32)
+                    for dwx in world_deltas[0]:
+                        rx2 = ((bx + dwx) * inv_half[0]) ** 2
+                        for dwy in world_deltas[1]:
+                            counts += (rx2 + ((by + dwy) * inv_half[1]) ** 2) <= 1.0
+                    xy_cov[bi, bj] = counts / float(factor**2)
+                for iz in range(nz):
+                    if z_cov[iz] > 0.0:
+                        coverage[:, :, iz] = xy_cov * z_cov[iz]
+                return coverage
+
+            # Unrotated ellipsoid: slice-by-slice with boundary-only supersampling.
+            z_max = (uz_1d + du[2]) ** 2
+            z_min = np.maximum(0.0, uz_1d - du[2]) ** 2
+            for iz in range(nz):
+                if z_min[iz] > 1.0:
+                    continue
+                inside_all = (xy_max + z_max[iz]) <= 1.0
+                outside_all = (xy_min + z_min[iz]) > 1.0
+                slice_cov = coverage[:, :, iz]
+                slice_cov[inside_all] = 1.0
+                boundary = ~(inside_all | outside_all)
+                bi, bj = np.nonzero(boundary)
+                if bi.size:
+                    bx = wx_1d[bi]
+                    by = wy_1d[bj]
+                    bz = wz_1d[iz]
+                    counts = np.zeros(bi.size, dtype=np.int32)
+                    z_terms = [
+                        ((bz + dwz) * inv_half[2]) ** 2 for dwz in world_deltas[2]
+                    ]
+                    for dwx in world_deltas[0]:
+                        rx2 = ((bx + dwx) * inv_half[0]) ** 2
+                        for dwy in world_deltas[1]:
+                            rxy2 = rx2 + ((by + dwy) * inv_half[1]) ** 2
+                            for rz2 in z_terms:
+                                counts += (rxy2 + rz2) <= 1.0
+                    slice_cov[bi, bj] = counts * inv_subvoxels
+            return coverage
+
+        # Rotated shape: slice-by-slice exact interval classification + boundary-only
+        # supersampling.
+        wx_col = wx_1d[:, None]
+        wy_row = wy_1d[None, :]
+        base0 = wx_col * rotation[0, 0] + wy_row * rotation[1, 0]
+        base1 = wx_col * rotation[0, 1] + wy_row * rotation[1, 1]
+        base2 = wx_col * rotation[0, 2] + wy_row * rotation[1, 2]
+        world_offsets = [
+            (dwx, dwy, dwz)
+            for dwx in world_deltas[0]
+            for dwy in world_deltas[1]
+            for dwz in world_deltas[2]
+        ]
+
+        for iz in range(nz):
+            wz = wz_1d[iz]
+            l0 = base0 + wz * rotation[2, 0]
+            l1 = base1 + wz * rotation[2, 1]
+            l2 = base2 + wz * rotation[2, 2]
+            a0 = np.abs(l0)
+            a1 = np.abs(l1)
+            a2 = np.abs(l2)
+            if item.kind == "box":
+                inside_all = (
+                    (a0 <= half_size[0] - dl[0])
+                    & (a1 <= half_size[1] - dl[1])
+                    & (a2 <= half_size[2] - dl[2])
+                )
+                outside_all = (
+                    (a0 > half_size[0] + dl[0])
+                    | (a1 > half_size[1] + dl[1])
+                    | (a2 > half_size[2] + dl[2])
+                )
+            elif item.kind == "cylinder":
+                u0 = a0 * inv_half[0]
+                u1 = a1 * inv_half[1]
+                inside_all = ((u0 + du[0]) ** 2 + (u1 + du[1]) ** 2 <= 1.0) & (
+                    a2 <= half_size[2] - dl[2]
+                )
+                outside_all = (
+                    np.maximum(0.0, u0 - du[0]) ** 2 + np.maximum(0.0, u1 - du[1]) ** 2
+                    > 1.0
+                ) | (a2 > half_size[2] + dl[2])
+            else:
+                u0 = a0 * inv_half[0]
+                u1 = a1 * inv_half[1]
+                u2 = a2 * inv_half[2]
+                inside_all = (u0 + du[0]) ** 2 + (u1 + du[1]) ** 2 + (
+                    u2 + du[2]
+                ) ** 2 <= 1.0
+                outside_all = (
+                    np.maximum(0.0, u0 - du[0]) ** 2
+                    + np.maximum(0.0, u1 - du[1]) ** 2
+                    + np.maximum(0.0, u2 - du[2]) ** 2
+                    > 1.0
+                )
+
+            slice_cov = coverage[:, :, iz]
+            slice_cov[inside_all] = 1.0
+            boundary = ~(inside_all | outside_all)
+            bi, bj = np.nonzero(boundary)
+            if bi.size:
+                bx = wx_1d[bi]
+                by = wy_1d[bj]
+                counts = np.zeros(bi.size, dtype=np.int32)
+                for dwx, dwy, dwz in world_offsets:
+                    sx_b = bx + dwx
+                    sy_b = by + dwy
+                    sz_b = wz + dwz
+                    bl0 = (
+                        sx_b * rotation[0, 0]
+                        + sy_b * rotation[1, 0]
+                        + sz_b * rotation[2, 0]
+                    )
+                    bl1 = (
+                        sx_b * rotation[0, 1]
+                        + sy_b * rotation[1, 1]
+                        + sz_b * rotation[2, 1]
+                    )
+                    bl2 = (
+                        sx_b * rotation[0, 2]
+                        + sy_b * rotation[1, 2]
+                        + sz_b * rotation[2, 2]
+                    )
+                    if item.kind == "box":
+                        counts += (
+                            (np.abs(bl0) <= half_size[0])
+                            & (np.abs(bl1) <= half_size[1])
+                            & (np.abs(bl2) <= half_size[2])
+                        )
+                    elif item.kind == "cylinder":
+                        counts += (
+                            (bl0 * inv_half[0]) ** 2 + (bl1 * inv_half[1]) ** 2 <= 1.0
+                        ) & (np.abs(bl2) <= half_size[2])
+                    else:
+                        counts += (bl0 * inv_half[0]) ** 2 + (
+                            bl1 * inv_half[1]
+                        ) ** 2 + (bl2 * inv_half[2]) ** 2 <= 1.0
+                slice_cov[bi, bj] = counts * inv_subvoxels
+        return coverage
 
     def rasterize_b0_inhomogeneity(self) -> np.ndarray:
         """Return an analytic 2D/3D B0 map centred on the reference in ppm.
@@ -673,19 +887,29 @@ class PhantomDesign:
         if uses_legacy_b0 and self.b0_inhomogeneity_mode != "none":
             raise ValueError("cannot add a ppm B0 inhomogeneity to legacy Hz B0 data")
         grid = self.simulation_shape
-        b0_map = np.zeros(grid, dtype=float)
+        b0_map: Optional[np.ndarray] = None
         for item in self.shapes:
             region = self.rasterize_mask(item)
-            b0_value = item.b0_hz if uses_legacy_b0 else item.b0_ppm
-            if region.dtype == np.bool_:
-                b0_map[region] = b0_value
-            else:
-                # Preserve the documented later-shape overwrite order while
-                # blending partially occupied boundary voxels by volume.
-                b0_map = b0_map * (1.0 - region) + float(b0_value) * region
-            for peak in item.peaks:
-                if not self.includes_peak(peak):
-                    continue
+            b0_value = float(item.b0_hz if uses_legacy_b0 else item.b0_ppm)
+            if b0_value != 0.0 or b0_map is not None:
+                if b0_map is None:
+                    b0_map = np.zeros(grid, dtype=float)
+                if region.dtype == np.bool_:
+                    b0_map[region] = b0_value
+                else:
+                    # Preserve the documented later-shape overwrite order while
+                    # blending partially occupied boundary voxels by volume.
+                    b0_map *= 1.0 - region
+                    if b0_value != 0.0:
+                        b0_map += b0_value * region
+            included_peaks = [peak for peak in item.peaks if self.includes_peak(peak)]
+            if not included_peaks:
+                continue
+            region_float = (
+                region if region.dtype == np.float64 else region.astype(np.float64)
+            )
+            single_peak = len(included_peaks) == 1
+            for peak in included_peaks:
                 component_name = f"{item.name}: {peak.name}"
                 species.append(
                     ChemicalSpecies(
@@ -697,18 +921,33 @@ class PhantomDesign:
                         frequency_offset_hz=peak.frequency_hz,
                     )
                 )
-                concentration_maps[component_name] = (
-                    region.astype(float) * peak.amplitude
-                )
-                region_float = region.astype(float)
+                if peak.amplitude == 1.0 and single_peak:
+                    concentration_maps[component_name] = region_float
+                else:
+                    concentration_maps[component_name] = region_float * float(
+                        peak.amplitude
+                    )
                 initial_polarization = peak.effective_initial_polarization(
                     item.initial_mz
                 )
-                initial_mz_maps[component_name] = 1.0 + region_float * (
-                    initial_polarization - 1.0
-                )
-        if not uses_legacy_b0:
-            b0_map += self.rasterize_b0_inhomogeneity()
+                if initial_polarization == 1.0:
+                    initial_mz_maps[component_name] = np.broadcast_to(
+                        np.float64(1.0), grid
+                    )
+                else:
+                    initial_mz_maps[component_name] = 1.0 + region_float * (
+                        initial_polarization - 1.0
+                    )
+        if not uses_legacy_b0 and (
+            self.b0_inhomogeneity_mode != "none" and self.b0_inhomogeneity_ppm != 0.0
+        ):
+            inhom = self.rasterize_b0_inhomogeneity()
+            if b0_map is None:
+                b0_map = inhom
+            else:
+                b0_map += inhom
+        if b0_map is None:
+            b0_map = np.broadcast_to(np.float64(0.0), grid)
         if self.dynamic_enabled:
             if uses_legacy_b0:
                 raise ValueError("dynamic designs require ppm-based B0 maps")

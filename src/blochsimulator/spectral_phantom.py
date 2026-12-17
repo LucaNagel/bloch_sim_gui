@@ -296,6 +296,15 @@ class FatWaterSpecies:
         ]
 
 
+def _is_broadcast_constant(arr: Optional[np.ndarray]) -> bool:
+    """Return True when ``arr`` is a zero-stride broadcast of a single value."""
+    return (
+        isinstance(arr, np.ndarray)
+        and arr.size > 0
+        and all(stride == 0 for stride in arr.strides)
+    )
+
+
 @dataclass
 class SpectralPhantom:
     """
@@ -369,7 +378,7 @@ class SpectralPhantom:
     t2_star_maps: Optional[Dict[str, np.ndarray]] = None
 
     # Computed fields
-    positions: np.ndarray = field(init=False, repr=False)
+    _positions: Optional[np.ndarray] = field(default=None, init=False, repr=False)
     _frequency_offsets: Dict[str, float] = field(init=False, repr=False)
 
     def __post_init__(self):
@@ -414,27 +423,41 @@ class SpectralPhantom:
                     f"Concentration map for '{name}' has shape {cmap.shape}, "
                     f"expected {self.shape}"
                 )
-            if not np.all(np.isfinite(cmap)) or np.any(cmap < 0):
+            if _is_broadcast_constant(cmap):
+                val = float(cmap.flat[0])
+                if not np.isfinite(val) or val < 0:
+                    raise ValueError(
+                        f"Concentration map for '{name}' must be finite and non-negative"
+                    )
+            elif not np.all(np.isfinite(cmap)) or np.any(cmap < 0):
                 raise ValueError(
                     f"Concentration map for '{name}' must be finite and non-negative"
                 )
 
         if self.initial_mz_maps is None:
             self.initial_mz_maps = {
-                species.name: np.ones(self.shape, dtype=np.float64)
+                species.name: np.broadcast_to(np.float64(1.0), self.shape)
                 for species in self.species
             }
         for species in self.species:
             name = species.name
             if name not in self.initial_mz_maps:
-                self.initial_mz_maps[name] = np.ones(self.shape, dtype=np.float64)
+                self.initial_mz_maps[name] = np.broadcast_to(
+                    np.float64(1.0), self.shape
+                )
             mz_map = np.asarray(self.initial_mz_maps[name], dtype=np.float64)
             if mz_map.shape != self.shape:
                 raise ValueError(
                     f"Initial Mz map for '{name}' has shape {mz_map.shape}, "
                     f"expected {self.shape}"
                 )
-            if not np.all(np.isfinite(mz_map)) or np.any(mz_map < 0):
+            if _is_broadcast_constant(mz_map):
+                val = float(mz_map.flat[0])
+                if not np.isfinite(val) or val < 0:
+                    raise ValueError(
+                        f"Initial Mz map for '{name}' must be finite and non-negative"
+                    )
+            elif not np.all(np.isfinite(mz_map)) or np.any(mz_map < 0):
                 raise ValueError(
                     f"Initial Mz map for '{name}' must be finite and non-negative"
                 )
@@ -493,22 +516,32 @@ class SpectralPhantom:
             raise ValueError("spectral_points must be an integer >= 2")
 
     def _compute_coordinates(self):
-        """Compute spatial coordinates."""
-        ndim = len(self.shape)
-        coords = Phantom.coordinate_vectors(self.shape, self.affine_ijk_to_xyz_m)
+        """Defer full-grid coordinate expansion until ``positions`` is accessed."""
+        self._positions = None
 
-        if ndim == 1:
-            self.positions = np.column_stack(
-                [coords[0], np.zeros_like(coords[0]), np.zeros_like(coords[0])]
-            )
-        elif ndim == 2:
-            X, Y = np.meshgrid(coords[0], coords[1], indexing="ij")
-            self.positions = np.column_stack(
-                [X.ravel(), Y.ravel(), np.zeros(np.prod(self.shape))]
-            )
-        else:
-            X, Y, Z = np.meshgrid(coords[0], coords[1], coords[2], indexing="ij")
-            self.positions = np.column_stack([X.ravel(), Y.ravel(), Z.ravel()])
+    @property
+    def positions(self) -> np.ndarray:
+        """Lazily computed ``(nvoxels, 3)`` voxel-center coordinates in metres."""
+        if self._positions is None:
+            ndim = len(self.shape)
+            coords = Phantom.coordinate_vectors(self.shape, self.affine_ijk_to_xyz_m)
+            if ndim == 1:
+                self._positions = np.column_stack(
+                    [coords[0], np.zeros_like(coords[0]), np.zeros_like(coords[0])]
+                )
+            elif ndim == 2:
+                X, Y = np.meshgrid(coords[0], coords[1], indexing="ij")
+                self._positions = np.column_stack(
+                    [X.ravel(), Y.ravel(), np.zeros(np.prod(self.shape))]
+                )
+            else:
+                X, Y, Z = np.meshgrid(coords[0], coords[1], coords[2], indexing="ij")
+                self._positions = np.column_stack([X.ravel(), Y.ravel(), Z.ravel()])
+        return self._positions
+
+    @positions.setter
+    def positions(self, value: np.ndarray) -> None:
+        self._positions = value
 
     def _compute_frequencies(self):
         """Compute frequency offset for each species."""
@@ -663,17 +696,22 @@ class SpectralPhantom:
     ) -> np.ndarray:
         """Return the spatial B0 offset converted to Hz for one field."""
         if self.b0_map_ppm is not None:
+            eff_field = (
+                self.field_strength if field_strength is None else field_strength
+            )
+            eff_nucleus = self.nucleus if nucleus is None else nucleus
+            if _is_broadcast_constant(self.b0_map_ppm):
+                hz_val = float(
+                    ppm_to_hz(float(self.b0_map_ppm.flat[0]), eff_field, eff_nucleus)
+                )
+                return np.broadcast_to(np.float64(hz_val), self.shape)
             return np.asarray(
-                ppm_to_hz(
-                    self.b0_map_ppm,
-                    self.field_strength if field_strength is None else field_strength,
-                    self.nucleus if nucleus is None else nucleus,
-                ),
+                ppm_to_hz(self.b0_map_ppm, eff_field, eff_nucleus),
                 dtype=float,
             )
         if self.b0_map is not None:
             return np.asarray(self.b0_map, dtype=float)
-        return np.zeros(self.shape, dtype=float)
+        return np.broadcast_to(np.float64(0.0), self.shape)
 
     def get_b0_offset_map_ppm(
         self, field_strength: Optional[float] = None, nucleus: str = None
@@ -898,6 +936,7 @@ class SpectralPhantom:
             )
         )
         b0 = self.get_b0_offset_map_hz(effective_field, effective_nucleus)
+        b0_is_zero = _is_broadcast_constant(b0) and float(b0.flat[0]) == 0.0
         components = []
         for species in self.species:
             concentration = np.asarray(
@@ -907,6 +946,14 @@ class SpectralPhantom:
             if not np.any(active):
                 continue
             t1_map, t2_star = self.species_relaxation_maps(species.name)
+            shift_hz = float(
+                self.get_frequency_offset(
+                    species.name, effective_field, effective_nucleus
+                )
+                + reference_shift_hz
+            )
+            mz_map = self.initial_mz_maps[species.name]
+            is_unit_mz = _is_broadcast_constant(mz_map) and float(mz_map.flat[0]) == 1.0
             components.append(
                 (
                     species.name,
@@ -916,15 +963,15 @@ class SpectralPhantom:
                         t1_map=t1_map,
                         t2_map=t2_star,
                         pd_map=concentration,
-                        b0_map=b0,
-                        chemical_shift_map=np.full(
-                            self.shape,
-                            self.get_frequency_offset(
-                                species.name, effective_field, effective_nucleus
-                            )
-                            + reference_shift_hz,
+                        b0_map=None if b0_is_zero else b0,
+                        chemical_shift_map=(
+                            None
+                            if shift_hz == 0.0
+                            else np.broadcast_to(np.float64(shift_hz), self.shape)
                         ),
-                        m0_map=self._component_m0_map(species.name),
+                        m0_map=(
+                            None if is_unit_mz else self._component_m0_map(species.name)
+                        ),
                         mask=active,
                         tx_sensitivity_map=getattr(self, "tx_sensitivity_map", None),
                         rx_sensitivity_maps=getattr(self, "rx_sensitivity_maps", None),
@@ -948,13 +995,13 @@ class SpectralPhantom:
         if species_name in t1_maps:
             t1 = np.asarray(t1_maps[species_name], dtype=float)
         else:
-            t1 = np.full(self.shape, species.t1, dtype=float)
+            t1 = np.broadcast_to(np.float64(species.t1), self.shape)
         if species_name in t2_star_maps:
             t2_star = np.asarray(t2_star_maps[species_name], dtype=float)
         elif self.t2_star_map is not None:
             t2_star = np.asarray(self.t2_star_map, dtype=float)
         else:
-            t2_star = np.full(self.shape, species.t2_star, dtype=float)
+            t2_star = np.broadcast_to(np.float64(species.t2_star), self.shape)
         return t1, t2_star
 
     def _relaxation_map_entries(self):

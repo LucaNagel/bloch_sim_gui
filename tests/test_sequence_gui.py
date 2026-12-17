@@ -2264,7 +2264,70 @@ def test_flash_auto_spoiler_tracks_phantom_geometry_and_subvoxel_grid(monkeypatc
     app.processEvents()
 
 
-def test_sequence_workspace_derives_shaped_rf_bandwidth_and_shares_reference():
+def test_flash_auto_spoiler_stays_valid_for_high_resolution_phantom(monkeypatch):
+    from blochsimulator.sequence.pulseq_builders import make_pulseq_flash
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    widget = SequenceSimulationWidget()
+    widget.sequence_source.setCurrentIndex(widget.FLASH_SOURCE)
+
+    # Small Phantoms with the exact voxel sizes of 128x128x32 and 1024x1024x32
+    # grids across a 220 mm FOV.
+    coarse = Phantom(
+        shape=(2, 2, 2),
+        fov=(2 * 0.22 / 128, 2 * 0.22 / 128, 2 * 0.22 / 32),
+        t1_map=np.ones((2, 2, 2)),
+        t2_map=np.ones((2, 2, 2)),
+        pd_map=np.ones((2, 2, 2)),
+    )
+    fine = Phantom(
+        shape=(2, 2, 2),
+        fov=(2 * 0.22 / 1024, 2 * 0.22 / 1024, 2 * 0.22 / 32),
+        t1_map=np.ones((2, 2, 2)),
+        t2_map=np.ones((2, 2, 2)),
+        pd_map=np.ones((2, 2, 2)),
+    )
+
+    # Default ideal spoiler mode: changing phantom resolution must not change
+    # the FLASH spoiler values or break sequence generation.
+    monkeypatch.setattr(widget, "_loaded_designed_phantom", lambda: coarse)
+    widget.refresh_object_summary()
+    coarse_values = (
+        widget.flash_spoiler_cycles_per_slice.value(),
+        widget.flash_spoiler_cycles_per_voxel.value(),
+    )
+
+    monkeypatch.setattr(widget, "_loaded_designed_phantom", lambda: fine)
+    widget.refresh_object_summary()
+    fine_values = (
+        widget.flash_spoiler_cycles_per_slice.value(),
+        widget.flash_spoiler_cycles_per_voxel.value(),
+    )
+    assert fine_values == pytest.approx(coarse_values)
+    assert fine_values == pytest.approx((1.0, 1.0))
+    make_pulseq_flash(**widget._flash_pulseq_parameters())
+
+    # Gradient mode with 1x1x1 (no subvoxel splitting): still targets the
+    # imaging voxel (1.0, 1.0) and builds cleanly.
+    widget.set_spoiler_configuration("gradient", (1, 1, 1))
+    widget.refresh_object_summary()
+    assert widget.flash_spoiler_cycles_per_slice.value() == pytest.approx(1.0)
+    assert widget.flash_spoiler_cycles_per_voxel.value() == pytest.approx(1.0)
+    make_pulseq_flash(**widget._flash_pulseq_parameters())
+
+    # Gradient mode with explicit subvoxel splitting on 1024x1024x32 on a
+    # clinical gradient system (32 mT/m, 130 T/m/s): auto spoiler clamps to
+    # the scanner gradient limit instead of crashing Pulseq.
+    widget.set_scanner_parameters({"max_grad_mtm": 32.0, "max_slew_tms": 130.0})
+    widget.set_spoiler_configuration("gradient", (1, 4, 1))
+    widget.refresh_object_summary()
+    assert widget._flash_auto_spoiler_clipped
+    assert widget.flash_spoiler_cycles_per_voxel.value() < 16.0
+    make_pulseq_flash(**widget._flash_pulseq_parameters())
+
+    widget.close()
+    widget.deleteLater()
+    app.processEvents()
     app = QApplication.instance() or QApplication(sys.argv)
     widget = SequenceSimulationWidget()
     widget.sequence_source.setCurrentIndex(widget.SS_BSSFP_SOURCE)

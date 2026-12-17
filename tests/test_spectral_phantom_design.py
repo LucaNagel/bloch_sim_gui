@@ -2119,3 +2119,126 @@ def test_designer_region_tab_writes_the_simulated_region(qt_application):
         assert dialog.simulation_region_summary.text() == ""
     finally:
         dialog.reject()
+
+
+@pytest.mark.parametrize("kind", ("ellipsoid", "cylinder", "box"))
+@pytest.mark.parametrize("rotation_deg", ((0.0, 0.0, 0.0), (17.0, -23.0, 31.0)))
+@pytest.mark.parametrize("sim_fov", (None, (0.16, 0.18, 0.14)))
+def test_boundary_only_supersampling_matches_brute_force_exactly(
+    kind, rotation_deg, sim_fov
+):
+    item = ShapeDefinition(
+        name="Shape",
+        kind=kind,
+        center=(0.48, 0.53, 0.49),
+        size=(0.55, 0.42, 0.61),
+        rotation_deg=rotation_deg,
+        peaks=[SpectralPeakDefinition(name="Water", amplitude=1.0)],
+    )
+    design = PhantomDesign(
+        shape=(16, 14, 12),
+        fov_m=(0.22, 0.20, 0.18),
+        supersampling_enabled=True,
+        supersampling_factor=4,
+        simulation_fov_m=sim_fov,
+        simulation_offset_m=(0.01, -0.005, 0.008) if sim_fov else (0.0, 0.0, 0.0),
+        shapes=[item],
+    )
+    fast = design.rasterize_mask(item)
+
+    # Brute-force reference over all factor^3 subvoxel offsets.
+    factor = int(design.supersampling_factor)
+    centres = (np.arange(factor, dtype=float) + 0.5) / factor
+    centre = np.asarray(item.center, dtype=float)
+    fov = np.asarray(design.fov_m, dtype=float)
+    angles = np.deg2rad(np.asarray(item.rotation_deg, dtype=float))
+    cx, cy, cz = np.cos(angles)
+    sx, sy, sz = np.sin(angles)
+    rx = np.asarray(((1, 0, 0), (0, cx, -sx), (0, sx, cx)))
+    ry = np.asarray(((cy, 0, sy), (0, 1, 0), (-sy, 0, cy)))
+    rz = np.asarray(((cz, -sz, 0), (sz, cz, 0), (0, 0, 1)))
+    rotation = rz @ ry @ rx
+    half_size = np.asarray(item.size, dtype=float) * fov / 2.0
+    ref = np.zeros(design.simulation_shape, dtype=float)
+    for ox in centres:
+        for oy in centres:
+            for oz in centres:
+                axes = [
+                    (normalized - centre[axis]) * fov[axis]
+                    for axis, normalized in enumerate(
+                        design._normalized_axes((ox, oy, oz))
+                    )
+                ]
+                wx = axes[0][:, None, None]
+                wy = axes[1][None, :, None]
+                wz = axes[2][None, None, :]
+                local = [
+                    wx * rotation[0, a] + wy * rotation[1, a] + wz * rotation[2, a]
+                    for a in range(3)
+                ]
+                if kind == "box":
+                    inside = (
+                        (np.abs(local[0]) <= half_size[0])
+                        & (np.abs(local[1]) <= half_size[1])
+                        & (np.abs(local[2]) <= half_size[2])
+                    )
+                else:
+                    radial = (local[0] / half_size[0]) ** 2 + (
+                        local[1] / half_size[1]
+                    ) ** 2
+                    if kind == "cylinder":
+                        inside = (radial <= 1.0) & (np.abs(local[2]) <= half_size[2])
+                    else:
+                        inside = radial + (local[2] / half_size[2]) ** 2 <= 1.0
+                ref += inside
+    ref /= float(factor**3)
+
+    np.testing.assert_array_equal(fast, ref)
+
+
+def test_phantom_lazy_defaults_and_active_properties_avoid_full_allocation():
+    from blochsimulator.phantom import Phantom
+
+    mask = np.zeros((16, 16, 4), dtype=bool)
+    mask[4:8, 4:8, 1:3] = True
+    phantom = Phantom(
+        shape=(16, 16, 4),
+        fov=(0.16, 0.16, 0.04),
+        t1_map=np.broadcast_to(np.float64(1.2), (16, 16, 4)),
+        t2_map=np.broadcast_to(np.float64(0.08), (16, 16, 4)),
+        mask=mask,
+    )
+    # Default maps and full-grid coordinates stay unmaterialized until accessed.
+    for attr in (
+        "pd_map",
+        "b0_map",
+        "chemical_shift_map",
+        "df_map",
+        "tx_sensitivity_map",
+        "rx_sensitivity_maps",
+        "m0_map",
+    ):
+        assert attr not in phantom.__dict__
+    assert phantom._positions is None
+
+    active = phantom.get_active_properties()
+    assert active["indices"].size == int(mask.sum())
+    assert active["positions"].shape == (int(mask.sum()), 3)
+    assert np.all(active["t1"] == 1.2)
+    assert np.all(active["t2"] == 0.08)
+    assert np.all(active["pd"] == 1.0)
+    assert np.all(active["tx_sensitivity"] == 1.0 + 0.0j)
+    assert active["rx_sensitivities"].shape == (1, int(mask.sum()))
+    assert np.all(active["m0"][:, 2] == 1.0)
+    # get_active_properties must not have forced full-grid materialization.
+    assert phantom._positions is None
+    assert "tx_sensitivity_map" not in phantom.__dict__
+    assert "rx_sensitivity_maps" not in phantom.__dict__
+    assert "m0_map" not in phantom.__dict__
+
+    # Accessing attributes lazily materializes writable arrays and matches active slices.
+    full_positions = phantom.positions
+    np.testing.assert_allclose(full_positions[active["indices"]], active["positions"])
+    phantom.b0_map[0, 0, 0] = 5.0
+    assert phantom.b0_map[0, 0, 0] == 5.0
+    assert phantom.df_map[0, 0, 0] == 5.0
