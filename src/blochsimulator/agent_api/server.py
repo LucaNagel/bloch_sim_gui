@@ -1,9 +1,9 @@
-"""MCP server that lets AI assistants build and check phantoms and sequences.
+"""MCP server that lets AI assistants build, check and simulate phantoms and sequences.
 
 Run it with ``blochsim-mcp`` (stdio).  It needs the optional ``mcp`` package:
 ``pip install "blochsimulator[mcp]"``.
 
-Files are only written by the ``save_*`` and ``render_*`` tools, and only
+Files are only written by the ``save_*``, ``render_*`` and ``simulate`` tools, and only
 into one directory: ``$BLOCHSIM_MCP_OUTPUT_DIR`` or, without it,
 ``./blochsim_phantoms``.  ``load_phantom`` and ``load_sequence`` read files by
 name from that directory or by absolute path.
@@ -15,6 +15,8 @@ import json
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+import numpy as np
 
 from . import catalog, mouse, sequences
 from .preview import (
@@ -33,8 +35,8 @@ PHANTOM_SUFFIXES = (".npz", ".h5", ".hdf5")
 MAX_SAVE_VOXELS = 8_000_000
 
 INSTRUCTIONS = f"""\
-Bloch Simulator: reference and checks for MRI/MRS phantom and sequence
-designs.
+Bloch Simulator: reference, checks and Bloch simulation for MRI/MRS
+phantom and sequence designs.
 
 PHANTOMS
 
@@ -115,7 +117,31 @@ the simulation then shows no signal there.
 Pitfalls: the default scanner is a preclinical system (400 mT/m,
 3000 T/m/s); for a clinical scanner set scanner max_grad_mtm ≈ 40 and
 max_slew_tms ≈ 150-200. Pass null for TR to get the shortest possible.
-Simulate a sequence on a phantom in the GUI.
+
+SIMULATION
+Phantom and sequence are each given as a design or as a file (bare name in
+the output directory, or absolute path).
+1. check_study(phantom, sequence) first (about a second): nucleus and field
+   must match (errors); warnings name peaks outside the receiver bandwidth
+   (they fold back), chemical-shift displacement in imaging, an empty slice,
+   an object larger than the FOV (aliasing) or far smaller, phantom voxels
+   coarser than imaging voxels, HP magnetization used up before the last
+   excitation, a bolus peak outside the acquisition window, bicarbonate or
+   other targets missing from the phantom. runtime.estimated_s says how
+   long simulate takes. Fix what matters before simulating.
+2. simulate(..., filename="name.nc") runs the Bloch simulation the GUI
+   runs and saves the result (open it in the GUI's Reconstruction Explorer
+   or with SequenceReconstructionModel.from_file). It waits up to wait_s;
+   longer runs return a job_id: call simulation_status(job_id) until
+   status is "done". snr adds receiver noise (relative to the peak).
+   The answer summarizes the reconstruction: images per pool, spectral
+   peaks in ppm, a time course per repetition/metabolite.
+3. render_simulation(path or job_id) draws the result: FID and spectrum
+   (slice_fid, PRESS), metabolite maps and summed spectrum (CSI), images
+   per pool, frames with a time course per metabolite (dynamic/SPSP), or
+   three central slices (3D).
+Only one simulation runs at a time; keep phantoms small (tens of thousands
+of active voxels) unless the user wants the full model.
 """
 
 PHANTOM_GUIDE = """\
@@ -392,6 +418,163 @@ def save_sequence_file(
         "warnings": report["warnings"],
         "summary": report["summary"],
     }
+
+
+def resolve_result_path(path: str) -> Path:
+    candidate = Path(path).expanduser()
+    if not candidate.is_absolute():
+        candidate = output_directory() / candidate
+    if not candidate.name.lower().endswith(".nc"):
+        raise ValueError("simulation results end in .nc")
+    if not candidate.is_file():
+        raise ValueError(f"{candidate} does not exist")
+    return candidate
+
+
+def _study_inputs(phantom, phantom_path, sequence, sequence_path):
+    """Phantom and sequence source: a design dict or a resolved Path."""
+    if (phantom is None) == (phantom_path is None):
+        raise ValueError("give either phantom (a design) or phantom_path")
+    if (sequence is None) == (sequence_path is None):
+        raise ValueError("give either sequence (a design) or sequence_path")
+    if phantom is not None and "shape" in phantom:
+        shape = phantom.get("shape") or []
+        try:
+            voxels = int(np.prod([int(v) for v in shape]))
+        except (TypeError, ValueError):
+            voxels = 0
+        if voxels > MAX_SAVE_VOXELS:
+            raise ValueError(
+                f"{voxels:,} voxels exceed the limit of {MAX_SAVE_VOXELS:,}"
+            )
+    phantom_source = (
+        phantom if phantom is not None else resolve_phantom_path(phantom_path)
+    )
+    sequence_source = (
+        sequence if sequence is not None else resolve_sequence_path(sequence_path)
+    )
+    return phantom_source, sequence_source
+
+
+def check_study_report(
+    phantom=None, phantom_path=None, sequence=None, sequence_path=None
+) -> Dict[str, Any]:
+    from . import simulation
+
+    return simulation.check_study(
+        *_study_inputs(phantom, phantom_path, sequence, sequence_path)
+    )
+
+
+def simulate_study(
+    filename: str,
+    phantom=None,
+    phantom_path=None,
+    sequence=None,
+    sequence_path=None,
+    snr: Optional[float] = None,
+    noise_seed: int = 0,
+    spoiler_mode: str = "ideal",
+    simulation_timestep_s: float = 2e-5,
+    wait_s: float = 50.0,
+    overwrite: bool = False,
+) -> Dict[str, Any]:
+    """Check, then start a simulation job and wait up to ``wait_s``."""
+    from . import simulation
+
+    name = _bare_name(filename, ".nc")
+    path = output_directory() / name
+    if path.exists() and not overwrite:
+        raise ValueError(f"{path} exists; pass overwrite=true to replace it")
+    sources = _study_inputs(phantom, phantom_path, sequence, sequence_path)
+    try:
+        study = simulation.build_study(*sources)
+    except simulation.StudyError as error:
+        return {"started": False, "ok": False, "errors": error.errors}
+    report = simulation._check_built(study, simulation_timestep_s)
+    if not report["ok"]:
+        return {"started": False, **report}
+    estimate = (report.get("runtime") or {}).get("estimated_s")
+    if estimate and estimate > simulation.MAX_SIMULATION_ESTIMATE_S:
+        return {
+            "started": False,
+            "ok": False,
+            "errors": [
+                {
+                    "path": "phantom.shape",
+                    "message": f"the simulation would take about "
+                    f"{estimate / 3600:.1f} h; run it in the GUI or reduce "
+                    "the phantom",
+                }
+            ],
+            "runtime": report.get("runtime"),
+        }
+    job = simulation.start_simulation(
+        study,
+        path,
+        simulation_timestep_s=simulation_timestep_s,
+        spoiler_mode=spoiler_mode,
+        snr=snr,
+        noise_seed=noise_seed,
+        estimate_s=estimate,
+    )
+    status = simulation.wait_for(job, max(0.0, min(float(wait_s), 240.0)))
+    status["started"] = True
+    status["check_warnings"] = report["warnings"]
+    if estimate is not None:
+        status["estimated_s"] = estimate
+    if status["status"] == "running" or status["status"] == "starting":
+        status["next"] = "call simulation_status(job_id) until status is done"
+    return status
+
+
+def simulation_status_report(job_id: str, wait_s: float = 30.0) -> Dict[str, Any]:
+    from . import simulation
+
+    job = simulation.get_job(job_id)
+    return simulation.wait_for(job, max(0.0, min(float(wait_s), 240.0)))
+
+
+def cancel_simulation_job(job_id: str) -> Dict[str, Any]:
+    from . import simulation
+
+    job = simulation.get_job(job_id)
+    job.cancel.set()
+    return simulation.wait_for(job, 10.0)
+
+
+def render_simulation_file(
+    path: Optional[str] = None,
+    job_id: Optional[str] = None,
+    repetition: Optional[int] = None,
+    png_filename: Optional[str] = None,
+):
+    """PNG bytes and caption of a saved simulation result."""
+    from . import simulation
+
+    if (path is None) == (job_id is None):
+        raise ValueError("give either path or job_id")
+    if png_filename is not None:
+        _bare_name(png_filename, ".png")
+    if job_id is not None:
+        job = simulation.get_job(job_id)
+        if job.status != "done":
+            return None, job.as_dict()
+        source = job.output_path
+    else:
+        source = resolve_result_path(path)
+    dataset = simulation.load_result_dataset(source)
+    png, caption = simulation.render_result_png(
+        dataset, title=source.name, repetition=repetition
+    )
+    info: Dict[str, Any] = {"rendered": True, "path": str(source), **caption}
+    if png_filename is not None:
+        directory = output_directory()
+        directory.mkdir(parents=True, exist_ok=True)
+        target = directory / png_filename
+        target.write_bytes(png)
+        info["png_path"] = str(target)
+    return png, info
 
 
 def resolve_sequence_path(path: str) -> Path:
@@ -692,6 +875,91 @@ def build_server():
         metabolite lines marked.
         png_filename also saves the picture in the output directory."""
         png, info = render_sequence_file(design, path, time_window_ms, png_filename)
+        text = json.dumps(info, indent=1)
+        if png is None:
+            return text
+        return [_image_class()(data=png, format="png"), text]
+
+    @server.tool()
+    def check_study(
+        phantom: Optional[Dict[str, Any]] = None,
+        phantom_path: Optional[str] = None,
+        sequence: Optional[Dict[str, Any]] = None,
+        sequence_path: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Does this sequence suit this phantom? Fast (no simulation).
+        Give the phantom as a design (shapes or mouse) or a file, the
+        sequence as a design or a .seq. Returns ok, errors (nucleus or field
+        mismatch, invalid inputs) and warnings (peaks outside the receiver
+        bandwidth, chemical-shift displacement, empty slice, object outside
+        or far smaller than the FOV, coarse phantom voxels, HP magnetization
+        used up, bolus peak outside the acquisition, missing metabolites),
+        plus peaks (absolute ppm, Hz from the receiver), receiver, geometry,
+        hyperpolarization_budget, bolus_timing and runtime.estimated_s."""
+        return check_study_report(phantom, phantom_path, sequence, sequence_path)
+
+    @server.tool()
+    def simulate(
+        filename: str,
+        phantom: Optional[Dict[str, Any]] = None,
+        phantom_path: Optional[str] = None,
+        sequence: Optional[Dict[str, Any]] = None,
+        sequence_path: Optional[str] = None,
+        snr: Optional[float] = None,
+        noise_seed: int = 0,
+        spoiler_mode: str = "ideal",
+        simulation_timestep_s: float = 2e-5,
+        wait_s: float = 50.0,
+        overwrite: bool = False,
+    ) -> Dict[str, Any]:
+        """Run the Bloch simulation of a sequence on a phantom, as the GUI
+        does, and save the result as filename (bare name ending in .nc) in
+        the output directory. Runs check_study first and refuses on errors.
+        Waits up to wait_s (max 240); a longer run returns job_id, progress
+        and eta_s: call simulation_status. When done, summary describes the
+        reconstruction (images per pool, spectral peaks in ppm, time course
+        per repetition and metabolite). snr adds receiver noise relative to
+        the peak signal; spoiler_mode "ideal" or "physical"."""
+        return simulate_study(
+            filename,
+            phantom,
+            phantom_path,
+            sequence,
+            sequence_path,
+            snr,
+            noise_seed,
+            spoiler_mode,
+            simulation_timestep_s,
+            wait_s,
+            overwrite,
+        )
+
+    @server.tool()
+    def simulation_status(job_id: str, wait_s: float = 30.0) -> Dict[str, Any]:
+        """Progress of a simulation job (waits up to wait_s for it to end):
+        status starting/running/done/failed/cancelled, progress, eta_s; when
+        done, result_path and the summary."""
+        return simulation_status_report(job_id, wait_s)
+
+    @server.tool()
+    def cancel_simulation(job_id: str) -> Dict[str, Any]:
+        """Stop a running simulation job."""
+        return cancel_simulation_job(job_id)
+
+    @server.tool()
+    def render_simulation(
+        path: Optional[str] = None,
+        job_id: Optional[str] = None,
+        repetition: Optional[int] = None,
+        png_filename: Optional[str] = None,
+    ):
+        """Picture of a simulation result (.nc path or finished job_id):
+        FID and spectrum in ppm for one voxel (slice FID, PRESS), metabolite
+        maps and the summed spectrum for CSI, the image and one per pool for
+        imaging, frames with a time course per metabolite for dynamic and
+        SPSP series (repetition picks one frame instead), three central
+        slices for 3D. png_filename also saves it in the output directory."""
+        png, info = render_simulation_file(path, job_id, repetition, png_filename)
         text = json.dumps(info, indent=1)
         if png is None:
             return text

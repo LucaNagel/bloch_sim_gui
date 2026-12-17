@@ -358,6 +358,12 @@ liver = TissueParameters(
 </details>
 
 
+## AI assistants (MCP)
+
+`pip install "blochsimulator[mcp]"` adds `blochsim-mcp`, an MCP server with
+which assistants such as Claude design, check, simulate and plot phantoms and
+sequences. See [AI assistants](https://blochsimulator.readthedocs.io/en/latest/getting_started/ai_assistants.html).
+
 ## Development
 
 For detailed packaging, release workflows, and CI/CD information, see the

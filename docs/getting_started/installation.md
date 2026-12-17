@@ -18,6 +18,7 @@ Optional extras:
 | Extra | Adds |
 | --- | --- |
 | `blochsimulator[export]` | DICOM and NIfTI export (`pydicom`, `nibabel`) |
+| `blochsimulator[mcp]` | MCP server for AI assistants, see [AI assistants](ai_assistants.md) |
 | `blochsimulator[docs]` | Tools to build this documentation |
 
 ## Desktop application
