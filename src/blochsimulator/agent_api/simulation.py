@@ -25,7 +25,7 @@ import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -86,6 +86,7 @@ class Study:
     field_strength_t: float
     sequence_reference_ppm: float
     warnings: List[Dict[str, Any]] = field(default_factory=list)
+    phantom_design: Optional[Dict[str, Any]] = None
     errors: List[Dict[str, Any]] = field(default_factory=list)
 
     @property
@@ -286,6 +287,9 @@ def build_study(phantom_source, sequence_source) -> Study:
         sequence_reference_ppm=reference,
         warnings=warnings,
         errors=pairing,
+        phantom_design=(
+            dict(phantom_source) if isinstance(phantom_source, Mapping) else None
+        ),
     )
 
 
@@ -876,6 +880,7 @@ class SimulationJob:
     id: str
     output_path: Path
     estimate_s: Optional[float]
+    kind: str = "simulation"
     status: str = "starting"
     done: int = 0
     total: int = 0
@@ -883,6 +888,7 @@ class SimulationJob:
     started: float = field(default_factory=time.time)
     finished: Optional[float] = None
     summary: Optional[Dict[str, Any]] = None
+    png_path: Optional[Path] = None
     error: Optional[str] = None
     cancel: threading.Event = field(default_factory=threading.Event)
     thread: Optional[threading.Thread] = None
@@ -891,6 +897,7 @@ class SimulationJob:
         elapsed = (self.finished or time.time()) - self.started
         item: Dict[str, Any] = {
             "job_id": self.id,
+            "kind": self.kind,
             "status": self.status,
             "elapsed_s": round(elapsed, 1),
         }
@@ -905,6 +912,8 @@ class SimulationJob:
                 item["message"] = self.message
         if self.status == "done":
             item["result_path"] = str(self.output_path)
+            if self.png_path is not None:
+                item["png_path"] = str(self.png_path)
             item["summary"] = self.summary
         if self.error:
             item["error"] = self.error
@@ -916,7 +925,18 @@ MAX_JOBS = 20
 _JOBS_LOCK = threading.Lock()
 
 
-def _run_simulation(job: SimulationJob, study: Study, options: Dict[str, Any]):
+def simulate_built(
+    study: Study,
+    options: Mapping[str, Any],
+    *,
+    progress: Optional[Callable[[int, int], None]] = None,
+    cancel: Optional[Callable[[], bool]] = None,
+    status: Optional[Callable[[str], None]] = None,
+):
+    """Simulate a built study as the GUI does: the result and notes.
+
+    Adds receiver metadata and, with ``options["snr"]``, receiver noise.
+    """
     from ..sequence.receiver import (
         ReceiverNoise,
         apply_receiver_noise,
@@ -924,80 +944,79 @@ def _run_simulation(job: SimulationJob, study: Study, options: Dict[str, Any]):
     )
     from ..simulator import BlochSimulator
 
-    def progress(done, total):
-        job.done, job.total = int(done), int(total)
-        job.status = "running"
-
-    def status(message):
-        job.message = str(message)
-
-    try:
-        simulator = BlochSimulator()
-        kwargs: Dict[str, Any] = {
-            "signal_weighting": "voxel",
-            "progress_callback": progress,
-            "cancel_callback": job.cancel.is_set,
-            "status_callback": status,
-            "simulation_timestep_s": options["simulation_timestep_s"],
-            "spoiler_mode": options["spoiler_mode"],
-        }
-        if study.spectral:
-            kwargs.update(
-                field_strength_t=study.field_strength_t,
-                nucleus=study.nucleus,
-                sequence_reference_ppm=study.sequence_reference_ppm,
+    simulator = BlochSimulator()
+    kwargs: Dict[str, Any] = {
+        "signal_weighting": "voxel",
+        "progress_callback": progress,
+        "cancel_callback": cancel,
+        "status_callback": status,
+        "simulation_timestep_s": options.get(
+            "simulation_timestep_s", DEFAULT_TIMESTEP_S
+        ),
+        "spoiler_mode": options.get("spoiler_mode", "ideal"),
+    }
+    if study.spectral:
+        kwargs.update(
+            field_strength_t=study.field_strength_t,
+            nucleus=study.nucleus,
+            sequence_reference_ppm=study.sequence_reference_ppm,
+        )
+    if study.dynamic:
+        run = simulator.simulate_dynamic_sequence
+    elif study.spectral:
+        run = simulator.simulate_spectral_sequence
+    else:
+        run = simulator.simulate_sequence
+    result = run(study.program, study.phantom, **kwargs)
+    result.metadata["receiver_acquisition"] = receiver_acquisition_metadata(
+        study.program,
+        nucleus=study.nucleus,
+        field_strength_t=study.field_strength_t,
+        phantom=study.phantom,
+        signal_weighting="voxel",
+    )
+    notes = []
+    if options.get("snr"):
+        try:
+            noise = ReceiverNoise(
+                mode="relative",
+                snr=float(options["snr"]),
+                seed=int(options.get("noise_seed", 0)),
             )
-        if study.dynamic:
-            run = simulator.simulate_dynamic_sequence
-        elif study.spectral:
-            run = simulator.simulate_spectral_sequence
-        else:
-            run = simulator.simulate_sequence
+            result = apply_receiver_noise(result, noise)
+        except ValueError as error:
+            notes.append(f"noise not added: {error}")
+    return result, notes
+
+
+def study_sidecar_path(result_path: Path) -> Path:
+    return result_path.with_name(result_path.name[: -len(".nc")] + STUDY_SUFFIX)
+
+
+def save_result(result, study: Study, path: Path, options, summary) -> None:
+    """Save a result as NetCDF with its ``.study.json`` sidecar."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    result.save(path)
+    sidecar = {
+        "phantom": study.phantom_source,
+        "phantom_design": study.phantom_design,
+        "sequence": study.sequence_source,
+        "sequence_design": study.sequence_design,
+        "options": dict(options),
+        "summary": summary,
+    }
+    study_sidecar_path(path).write_text(
+        json.dumps(sequences._json_ready(sidecar), indent=1), encoding="utf-8"
+    )
+
+
+def _run_job(job: SimulationJob, work: Callable[[SimulationJob], Dict[str, Any]]):
+    try:
         job.status = "running"
-        started = time.perf_counter()
-        result = run(study.program, study.phantom, **kwargs)
-        runtime = time.perf_counter() - started
+        summary = work(job)
         if job.cancel.is_set():
             job.status = "cancelled"
             return
-        result.metadata["receiver_acquisition"] = receiver_acquisition_metadata(
-            study.program,
-            nucleus=study.nucleus,
-            field_strength_t=study.field_strength_t,
-            phantom=study.phantom,
-            signal_weighting="voxel",
-        )
-        notes = []
-        if options.get("snr"):
-            try:
-                noise = ReceiverNoise(
-                    mode="relative",
-                    snr=float(options["snr"]),
-                    seed=int(options.get("noise_seed", 0)),
-                )
-                result = apply_receiver_noise(result, noise)
-            except ValueError as error:
-                notes.append(f"noise not added: {error}")
-        job.message = "saving"
-        job.output_path.parent.mkdir(parents=True, exist_ok=True)
-        result.save(job.output_path)
-        summary = summarize_result(result, study)
-        summary["runtime_s"] = round(runtime, 2)
-        if notes:
-            summary["notes"] = notes
-        sidecar = {
-            "phantom": study.phantom_source,
-            "sequence": study.sequence_source,
-            "sequence_design": study.sequence_design,
-            "options": options,
-            "summary": summary,
-        }
-        study_path = job.output_path.with_name(
-            job.output_path.name[: -len(".nc")] + STUDY_SUFFIX
-        )
-        study_path.write_text(
-            json.dumps(sequences._json_ready(sidecar), indent=1), encoding="utf-8"
-        )
         job.summary = summary
         job.status = "done"
     except Exception as error:  # noqa: BLE001 - the job reports it
@@ -1008,6 +1027,44 @@ def _run_simulation(job: SimulationJob, study: Study, options: Dict[str, Any]):
             job.error = f"{type(error).__name__}: {error}"
     finally:
         job.finished = time.time()
+
+
+def launch_job(
+    output_path: Path,
+    work: Callable[[SimulationJob], Dict[str, Any]],
+    *,
+    kind: str = "simulation",
+    estimate_s: Optional[float] = None,
+) -> SimulationJob:
+    """Run ``work(job)`` in a background thread; one job at a time."""
+    with _JOBS_LOCK:
+        running = [j for j in JOBS.values() if j.status in {"starting", "running"}]
+        if running:
+            raise ValueError(
+                f"{running[0].kind} job {running[0].id} is still running; wait "
+                "for it (simulation_status) or cancel it first"
+            )
+        job = SimulationJob(
+            id=uuid.uuid4().hex[:8],
+            output_path=output_path,
+            estimate_s=estimate_s,
+            kind=kind,
+        )
+        JOBS[job.id] = job
+        while len(JOBS) > MAX_JOBS:
+            JOBS.popitem(last=False)
+    job.thread = threading.Thread(target=_run_job, args=(job, work), daemon=True)
+    job.thread.start()
+    return job
+
+
+def check_simulation_options(spoiler_mode, simulation_timestep_s, snr) -> None:
+    if spoiler_mode not in {"ideal", "physical"}:
+        raise ValueError("spoiler_mode must be 'ideal' or 'physical'")
+    if not (simulation_timestep_s > 0 and simulation_timestep_s <= 1e-3):
+        raise ValueError("simulation_timestep_s must be in (0, 1 ms]")
+    if snr is not None and not snr > 0:
+        raise ValueError("snr must be positive")
 
 
 def start_simulation(
@@ -1021,36 +1078,37 @@ def start_simulation(
     estimate_s: Optional[float] = None,
 ) -> SimulationJob:
     """Run ``study`` in a background thread; returns the job at once."""
-    if spoiler_mode not in {"ideal", "physical"}:
-        raise ValueError("spoiler_mode must be 'ideal' or 'physical'")
-    if not (simulation_timestep_s > 0 and simulation_timestep_s <= 1e-3):
-        raise ValueError("simulation_timestep_s must be in (0, 1 ms]")
-    if snr is not None and not snr > 0:
-        raise ValueError("snr must be positive")
-    with _JOBS_LOCK:
-        running = [j for j in JOBS.values() if j.status in {"starting", "running"}]
-        if running:
-            raise ValueError(
-                f"simulation {running[0].id} is still running; wait for it "
-                "(simulation_status) or cancel it first"
-            )
-        job = SimulationJob(
-            id=uuid.uuid4().hex[:8], output_path=output_path, estimate_s=estimate_s
-        )
-        JOBS[job.id] = job
-        while len(JOBS) > MAX_JOBS:
-            JOBS.popitem(last=False)
+    check_simulation_options(spoiler_mode, simulation_timestep_s, snr)
     options = {
         "simulation_timestep_s": float(simulation_timestep_s),
         "spoiler_mode": spoiler_mode,
         "snr": snr,
         "noise_seed": int(noise_seed),
     }
-    job.thread = threading.Thread(
-        target=_run_simulation, args=(job, study, options), daemon=True
-    )
-    job.thread.start()
-    return job
+
+    def work(job: SimulationJob) -> Dict[str, Any]:
+        def progress(done, total):
+            job.done, job.total = int(done), int(total)
+
+        def status(message):
+            job.message = str(message)
+
+        started = time.perf_counter()
+        result, notes = simulate_built(
+            study, options, progress=progress, cancel=job.cancel.is_set, status=status
+        )
+        runtime = time.perf_counter() - started
+        if job.cancel.is_set():
+            return {}
+        job.message = "saving"
+        summary = summarize_result(result, study)
+        summary["runtime_s"] = round(runtime, 2)
+        if notes:
+            summary["notes"] = notes
+        save_result(result, study, job.output_path, options, summary)
+        return summary
+
+    return launch_job(output_path, work, estimate_s=estimate_s)
 
 
 def get_job(job_id: str) -> SimulationJob:

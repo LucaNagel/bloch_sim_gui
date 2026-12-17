@@ -134,15 +134,33 @@ the output directory, or absolute path).
    runs and saves the result (open it in the GUI's Reconstruction Explorer
    or with SequenceReconstructionModel.from_file). It waits up to wait_s;
    longer runs return a job_id: call simulation_status(job_id) until
-   status is "done". snr adds receiver noise (relative to the peak).
+   status is "done". snr adds receiver noise as the GUI's relative mode:
+   the single-scan SNR of the whole object's ideal 90-degree FID, so one
+   image voxel sees far less.
    The answer summarizes the reconstruction: images per pool, spectral
    peaks in ppm, a time course per repetition/metabolite.
 3. render_simulation(path or job_id) draws the result: FID and spectrum
    (slice_fid, PRESS), metabolite maps and summed spectrum (CSI), images
    per pool, frames with a time course per metabolite (dynamic/SPSP), or
    three central slices (3D).
-Only one simulation runs at a time; keep phantoms small (tens of thousands
-of active voxels) unless the user wants the full model.
+4. analyze_simulation(path or job_id, roi) gives numbers instead of a
+   picture: roi {{"region": "kidney"}} (mouse/head organ or design shape
+   name), {{"box_mm": {{"x": [lo, hi], ...}}}} in scanner mm or {{"voxel":
+   [row, col]}}; omitted = whole image. Returns the ROI time course per
+   metabolite (peak, peak_t_s, auc, auc ratio to the first, purity), ROI
+   spectrum peaks for CSI, mean/std/max for images, SNR with noise. Use it
+   for quantitative answers ("lactate/pyruvate AUC in the kidney").
+5. sweep_study(filename="name.sweep.json", parameter, values, ...) runs the
+   study for up to 12 values of one design field ("sequence.parameters.
+   flip_angle_deg", "phantom.left_cortex_kpl_s_inv") and tabulates the ROI
+   metrics per value: use it to optimize a parameter.
+6. point_spread_function(filename="name.psf.json", sequence, ...) simulates
+   a point source: FWHM per axis in mm and voxels, broadening from T2*/HP
+   decay over k-space, sidelobes, and the slice profile of 2D sequences.
+   Use it for "what is the real resolution / slice thickness".
+Sweeps and PSFs run as jobs like simulate (simulation_status, one job at a
+time); keep phantoms small (tens of thousands of active voxels) unless the
+user wants the full model.
 """
 
 PHANTOM_GUIDE = """\
@@ -578,6 +596,217 @@ def render_simulation_file(
     return png, info
 
 
+def _wait_s(wait_s) -> float:
+    return max(0.0, min(float(wait_s), 240.0))
+
+
+def _job_reply(job, wait_s, extra=None) -> Dict[str, Any]:
+    from . import simulation
+
+    status = simulation.wait_for(job, _wait_s(wait_s))
+    status["started"] = True
+    status.update(extra or {})
+    if status["status"] in {"starting", "running"}:
+        status["next"] = "call simulation_status(job_id) until status is done"
+    return status
+
+
+def _png_reply(png, info, png_filename):
+    if png is not None and png_filename is not None:
+        directory = output_directory()
+        directory.mkdir(parents=True, exist_ok=True)
+        target = directory / png_filename
+        target.write_bytes(png)
+        info["png_path"] = str(target)
+    return png, info
+
+
+def analyze_simulation_file(
+    path: Optional[str] = None,
+    job_id: Optional[str] = None,
+    roi: Optional[Dict[str, Any]] = None,
+    slice_index: int = 0,
+    phantom_path: Optional[str] = None,
+    png_filename: Optional[str] = None,
+):
+    """ROI report and PNG of a saved simulation result."""
+    from . import analysis, simulation
+
+    if (path is None) == (job_id is None):
+        raise ValueError("give either path or job_id")
+    if png_filename is not None:
+        _bare_name(png_filename, ".png")
+    if job_id is not None:
+        job = simulation.get_job(job_id)
+        if job.kind != "simulation":
+            raise ValueError(f"job {job_id} is a {job.kind}, not a simulation")
+        if job.status != "done":
+            return None, job.as_dict()
+        source = job.output_path
+    else:
+        source = resolve_result_path(path)
+    dataset = simulation.load_result_dataset(source)
+    if phantom_path is not None:
+        phantom = simulation._build_phantom(resolve_phantom_path(phantom_path))[0]
+    else:
+        phantom = analysis.result_phantom(source, dataset)
+    if phantom is None and roi and ("region" in roi or "box_mm" in roi):
+        raise ValueError(
+            "the phantom of this result is unknown (results saved before the "
+            "phantom design was recorded); give phantom_path or use voxel"
+        )
+    report, plot = analysis.analyze_dataset(dataset, phantom, roi, int(slice_index))
+    report = {"path": str(source), **report}
+    png = analysis.render_analysis_png(report, plot, title=source.name)
+    return _png_reply(png, report, png_filename)
+
+
+def sweep_study_start(
+    filename: str,
+    parameter: str,
+    values: List[Any],
+    phantom=None,
+    phantom_path=None,
+    sequence=None,
+    sequence_path=None,
+    roi: Optional[Dict[str, Any]] = None,
+    slice_index: int = 0,
+    save_results: bool = False,
+    snr: Optional[float] = None,
+    noise_seed: int = 0,
+    spoiler_mode: str = "ideal",
+    simulation_timestep_s: float = 2e-5,
+    wait_s: float = 50.0,
+    overwrite: bool = False,
+) -> Dict[str, Any]:
+    """Check the first study, then simulate every value in a background job."""
+    from . import analysis, simulation
+
+    name = _bare_name(filename, ".sweep.json")
+    path = output_directory() / name
+    if path.exists() and not overwrite:
+        raise ValueError(f"{path} exists; pass overwrite=true to replace it")
+    simulation.check_simulation_options(spoiler_mode, simulation_timestep_s, snr)
+    sources = _study_inputs(phantom, phantom_path, sequence, sequence_path)
+    pairs = analysis.sweep_designs(parameter, *sources, values)
+    try:
+        study = simulation.build_study(*pairs[0])
+    except simulation.StudyError as error:
+        return {
+            "started": False,
+            "ok": False,
+            "value": values[0],
+            "errors": error.errors,
+        }
+    report = simulation._check_built(study, simulation_timestep_s)
+    if not report["ok"]:
+        return {"started": False, "value": values[0], **report}
+    if roi and "region" in roi:
+        analysis.match_region(analysis.phantom_regions(study.phantom), roi["region"])
+    estimate = (report.get("runtime") or {}).get("estimated_s")
+    total = estimate * len(values) if estimate else None
+    if total and total > analysis.MAX_SWEEP_ESTIMATE_S:
+        return {
+            "started": False,
+            "ok": False,
+            "errors": [
+                {
+                    "path": "values",
+                    "message": f"{len(values)} runs of about {estimate:.0f} s "
+                    f"would take {total / 60:.0f} min (limit "
+                    f"{analysis.MAX_SWEEP_ESTIMATE_S / 60:.0f} min); use fewer "
+                    "values or a smaller phantom",
+                }
+            ],
+        }
+    options = {
+        "simulation_timestep_s": float(simulation_timestep_s),
+        "spoiler_mode": spoiler_mode,
+        "snr": snr,
+        "noise_seed": int(noise_seed),
+    }
+    job = analysis.start_sweep(
+        pairs,
+        parameter,
+        list(values),
+        path,
+        roi=roi,
+        slice_index=int(slice_index),
+        options=options,
+        save_results=bool(save_results),
+        first_study=study,
+        estimate_s=total,
+    )
+    extra = {"check_warnings": report["warnings"]}
+    if total is not None:
+        extra["estimated_s"] = round(total, 1)
+    return _job_reply(job, wait_s, extra)
+
+
+def point_spread_start(
+    filename: str,
+    sequence=None,
+    sequence_path=None,
+    position_mm: Optional[List[float]] = None,
+    t1_s: float = 1e6,
+    t2_s: float = 1e6,
+    t2_star_s: Optional[float] = None,
+    off_resonance_hz: float = 0.0,
+    polarization_enhancement: Optional[float] = None,
+    frame: int = 0,
+    slice_profile: bool = True,
+    simulation_timestep_s: float = 2e-5,
+    wait_s: float = 50.0,
+    overwrite: bool = False,
+) -> Dict[str, Any]:
+    """Point-source PSF and slice profile of a sequence as a job."""
+    from ..sequence.psf import PointSource
+    from . import analysis, simulation
+
+    name = _bare_name(filename, ".psf.json")
+    path = output_directory() / name
+    if path.exists() and not overwrite:
+        raise ValueError(f"{path} exists; pass overwrite=true to replace it")
+    if (sequence is None) == (sequence_path is None):
+        raise ValueError("give either sequence (a design) or sequence_path")
+    source = sequence if sequence is not None else resolve_sequence_path(sequence_path)
+    try:
+        program = simulation._build_sequence(source)[0]
+    except simulation.StudyError as error:
+        return {"started": False, "ok": False, "errors": error.errors}
+    position = [0.0, 0.0, 0.0] if position_mm is None else list(position_mm)
+    if len(position) != 3:
+        raise ValueError("position_mm is [x, y, z] in scanner millimetres")
+    if not (t1_s > 0 and t2_s > 0 and (t2_star_s is None or t2_star_s > 0)):
+        raise ValueError("relaxation times must be positive")
+    if t2_star_s is not None and t2_star_s > t2_s:
+        raise ValueError("t2_star_s cannot exceed t2_s")
+    if polarization_enhancement is not None and not polarization_enhancement >= 1:
+        raise ValueError("polarization_enhancement is >= 1 (HP over thermal)")
+    if not (simulation_timestep_s > 0 and simulation_timestep_s <= 1e-3):
+        raise ValueError("simulation_timestep_s must be in (0, 1 ms]")
+    point = PointSource(
+        position_m=tuple(float(v) * 1e-3 for v in position),
+        t1_s=float(t1_s),
+        t2_s=float(t2_s),
+        t2_star_s=None if t2_star_s is None else float(t2_star_s),
+        off_resonance_hz=float(off_resonance_hz),
+        equilibrium_mz=(
+            1.0 if polarization_enhancement is None else 1.0 / polarization_enhancement
+        ),
+    )
+    job = analysis.start_point_spread(
+        program,
+        point,
+        path,
+        frame=int(frame),
+        slice_profile=bool(slice_profile),
+        simulation_timestep_s=float(simulation_timestep_s),
+        title=name[: -len(".psf.json")],
+    )
+    return _job_reply(job, wait_s)
+
+
 def resolve_sequence_path(path: str) -> Path:
     candidate = Path(path).expanduser()
     if not candidate.is_absolute():
@@ -956,8 +1185,10 @@ def build_server():
         Waits up to wait_s (max 240); a longer run returns job_id, progress
         and eta_s: call simulation_status. When done, summary describes the
         reconstruction (images per pool, spectral peaks in ppm, time course
-        per repetition and metabolite). snr adds receiver noise relative to
-        the peak signal; spoiler_mode "ideal" or "physical"."""
+        per repetition and metabolite). snr adds receiver noise: the
+        single-scan SNR of the whole object's ideal 90 degree FID (GUI
+        relative mode), so one image voxel sees far less; spoiler_mode
+        "ideal" or "physical"."""
         return simulate_study(
             filename,
             phantom,
@@ -974,14 +1205,15 @@ def build_server():
 
     @tool()
     def simulation_status(job_id: str, wait_s: float = 30.0) -> Dict[str, Any]:
-        """Progress of a simulation job (waits up to wait_s for it to end):
-        status starting/running/done/failed/cancelled, progress, eta_s; when
-        done, result_path and the summary."""
+        """Progress of a simulate, sweep_study or point_spread_function job
+        (waits up to wait_s for it to end): status starting/running/done/
+        failed/cancelled, progress, eta_s; when done, result_path, png_path
+        (sweeps, PSFs) and the summary or table."""
         return simulation_status_report(job_id, wait_s)
 
     @tool()
     def cancel_simulation(job_id: str) -> Dict[str, Any]:
-        """Stop a running simulation job."""
+        """Stop a running simulate, sweep_study or point_spread_function job."""
         return cancel_simulation_job(job_id)
 
     @tool()
@@ -1002,6 +1234,128 @@ def build_server():
         if png is None:
             return text
         return [_image_class()(data=png, format="png"), text]
+
+    @tool()
+    def analyze_simulation(
+        path: Optional[str] = None,
+        job_id: Optional[str] = None,
+        roi: Optional[Dict[str, Any]] = None,
+        slice_index: int = 0,
+        phantom_path: Optional[str] = None,
+        png_filename: Optional[str] = None,
+    ):
+        """Numbers from a simulation result (.nc path or finished job_id) in
+        a region of interest. roi is one of {"region": "kidney"} (organ or
+        tissue of a mouse/head phantom, shape name of a phantom design; all
+        matching labels, e.g. "kidney" = both cortices and medullae),
+        {"box_mm": {"x": [lo, hi], "y": [...], "z": [...]}} in scanner mm
+        (missing axes unbounded), {"voxel": [row, col]}, or omitted for the
+        whole image; "min_coverage" (default 0.5) is the share of a voxel
+        the region must fill. Returns per metabolite the ROI time course
+        (peak, peak_t_s, auc, auc ratio to the first, purity = own share of
+        the signal) for dynamic/SPSP series, ROI spectrum peak heights for
+        CSI, mean/std/max for single images, SNR when noise was added, and a
+        picture of the ROI outline and curves. phantom_path gives the
+        phantom of results saved without a design."""
+        png, info = analyze_simulation_file(
+            path, job_id, roi, slice_index, phantom_path, png_filename
+        )
+        text = json.dumps(sequences._json_ready(info), indent=1)
+        if png is None:
+            return text
+        return [_image_class()(data=png, format="png"), text]
+
+    @tool()
+    def sweep_study(
+        filename: str,
+        parameter: str,
+        values: List[Any],
+        phantom: Optional[Dict[str, Any]] = None,
+        phantom_path: Optional[str] = None,
+        sequence: Optional[Dict[str, Any]] = None,
+        sequence_path: Optional[str] = None,
+        roi: Optional[Dict[str, Any]] = None,
+        slice_index: int = 0,
+        save_results: bool = False,
+        snr: Optional[float] = None,
+        noise_seed: int = 0,
+        spoiler_mode: str = "ideal",
+        simulation_timestep_s: float = 2e-5,
+        wait_s: float = 50.0,
+        overwrite: bool = False,
+    ) -> Dict[str, Any]:
+        """Simulate one study for up to 12 values of one design parameter
+        and tabulate analyze_simulation's ROI metrics per value. parameter
+        is a dotted path into the design, starting with "sequence." or
+        "phantom." (e.g. "sequence.parameters.flip_angle_deg",
+        "sequence.parameters.metabolites[1].flip_angle_deg",
+        "phantom.left_cortex_kpl_s_inv"); the swept side must be a design, not a
+        file. Runs as a job (refused above 1 h total); filename ends in
+        .sweep.json and receives the table, a .sweep.png plots the metrics
+        against the value. save_results also keeps each run as
+        <name>_NN.nc. A value that makes the study invalid gives an error
+        row. Poll with simulation_status."""
+        return sweep_study_start(
+            filename,
+            parameter,
+            values,
+            phantom,
+            phantom_path,
+            sequence,
+            sequence_path,
+            roi,
+            slice_index,
+            save_results,
+            snr,
+            noise_seed,
+            spoiler_mode,
+            simulation_timestep_s,
+            wait_s,
+            overwrite,
+        )
+
+    @tool()
+    def point_spread_function(
+        filename: str,
+        sequence: Optional[Dict[str, Any]] = None,
+        sequence_path: Optional[str] = None,
+        position_mm: Optional[List[float]] = None,
+        t1_s: float = 1e6,
+        t2_s: float = 1e6,
+        t2_star_s: Optional[float] = None,
+        off_resonance_hz: float = 0.0,
+        polarization_enhancement: Optional[float] = None,
+        frame: int = 0,
+        slice_profile: bool = True,
+        simulation_timestep_s: float = 2e-5,
+        wait_s: float = 50.0,
+        overwrite: bool = False,
+    ) -> Dict[str, Any]:
+        """Effective resolution of a sequence: Bloch-simulates a point
+        source (position_mm in scanner mm, T1/T2/T2*, off-resonance; HP with
+        polarization_enhancement, which uses up the magnetization) and
+        reconstructs it. Returns per encoding axis FWHM in mm and voxels,
+        broadening against flat k-space weighting, peak shift, peak sidelobe
+        ratio; peak efficiency and energy in the source voxel; the spectral
+        line for CSI; for 2D sequences the slice profile per frame (FWHM vs
+        nominal thickness, centre shift, out-of-slice fraction). Runs as a
+        job; filename ends in .psf.json, a .psf.png shows the profiles."""
+        return point_spread_start(
+            filename,
+            sequence,
+            sequence_path,
+            position_mm,
+            t1_s,
+            t2_s,
+            t2_star_s,
+            off_resonance_hz,
+            polarization_enhancement,
+            frame,
+            slice_profile,
+            simulation_timestep_s,
+            wait_s,
+            overwrite,
+        )
 
     @server.resource(
         "blochsim://guide/sequence", name="sequence-guide", mime_type="text/markdown"

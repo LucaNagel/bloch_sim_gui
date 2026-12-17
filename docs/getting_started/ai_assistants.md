@@ -51,6 +51,7 @@ or by absolute path.
 | Mouse phantoms | `get_mouse_schema`, `default_mouse_phantom`, `validate_mouse_phantom`, `render_mouse_phantom`, `save_mouse_phantom` |
 | Sequences | `list_sequences`, `get_sequence_schema`, `default_sequence`, `list_sequence_examples`, `get_sequence_example`, `validate_sequence`, `render_sequence`, `save_sequence`, `load_sequence` |
 | Simulation | `check_study`, `simulate`, `simulation_status`, `cancel_simulation`, `render_simulation` |
+| Analysis | `analyze_simulation`, `sweep_study`, `point_spread_function` |
 
 The server also sends the assistant instructions on how to use these tools.
 Two guides are available as resources: `blochsim://guide/phantom` and
@@ -98,7 +99,8 @@ returns a picture. `save_*` writes files the GUI loads:
    the background and return a `job_id` for `simulation_status`. The answer
    summarizes the reconstruction: spectral peaks in ppm, image statistics per
    pool, and the time course per repetition or metabolite. `snr` adds
-   receiver noise.
+   receiver noise as the GUI's relative mode: it sets the single-scan SNR of
+   the whole object's ideal 90° FID, so a single image voxel sees far less.
 3. **`render_simulation(path or job_id)`** draws the result:
 
    | Result | Picture |
@@ -108,6 +110,60 @@ returns a picture. `save_*` writes files the GUI loads:
    | Images | Total and per pool, on one grey scale |
    | Dynamic or SPSP series | One row of frames per metabolite, with a time course |
    | 3D | Three central slices |
+
+### Analysis
+
+**`analyze_simulation(path or job_id, roi)`** measures a region of interest
+of a result and returns numbers plus a picture of the ROI outline and curves.
+The ROI is one of:
+
+| `roi` | Meaning |
+| --- | --- |
+| `{"region": "kidney"}` | An organ or tissue of the mouse or head phantom, or a shape of a phantom design. Every label whose words start with the query's words counts: `"kidney"` is both cortices and medullae, `"left kidney cortex"` one label. |
+| `{"box_mm": {"x": [-3, 3], "y": [-3, 3]}}` | A box in scanner millimetres; a missing axis is unbounded. |
+| `{"voxel": [row, col]}` | One image voxel. |
+| omitted | The whole image. |
+
+An image voxel belongs to the ROI when the region fills at least
+`min_coverage` of it (default 0.5). The report holds:
+
+- **Dynamic and SPSP series:** per metabolite the ROI time course, its peak,
+  time to peak, area under the curve and AUC ratio to the first metabolite,
+  and the purity (the metabolite's share of the ROI signal, known only in a
+  simulation).
+- **CSI:** the ROI spectrum with the height and position of each pool's peak.
+- **Single images:** mean, standard deviation and maximum, per pool too.
+- **SNR** when the result has receiver noise, from the background outside
+  the object.
+
+Results saved before the phantom design was recorded in the
+`.study.json` file need `phantom_path` for `region` and `box_mm`; mouse
+results always know their phantom.
+
+**`sweep_study(filename="name.sweep.json", parameter, values, ...)`**
+simulates one study for up to 12 values of one design field and tabulates
+the ROI metrics of `analyze_simulation` per value. `parameter` is a dotted
+path into the phantom or sequence design, for example
+`sequence.parameters.flip_angle_deg`,
+`sequence.parameters.metabolites[1].flip_angle_deg` or
+`phantom.left_cortex_kpl_s_inv`. The swept side must be a design, not a
+file. A value that makes the study invalid becomes an error row. The table is
+saved as `.sweep.json` and plotted as `.sweep.png`; `save_results` also keeps
+each run as `name_NN.nc`. Sweeps estimated to take more than an hour are
+refused.
+
+**`point_spread_function(filename="name.psf.json", sequence, ...)`**
+Bloch-simulates a point source (position, T1, T2, T2*, off-resonance, and
+hyperpolarization through `polarization_enhancement`) through the sequence
+and reconstructs it, as the GUI's PSF tab does. It reports per encoding axis
+the FWHM in millimetres and voxels, the broadening against flat k-space
+weighting, peak shift and sidelobe ratio, the energy kept in the source
+voxel, the spectral line width for CSI, and for 2D sequences the slice
+profile per frame (FWHM against the nominal thickness, centre shift,
+out-of-slice fraction).
+
+Sweeps and PSFs run as background jobs like `simulate`: follow them with
+`simulation_status` and stop them with `cancel_simulation`.
 
 Open `.nc` results in the GUI's Reconstruction Explorer, or in Python:
 
@@ -119,7 +175,7 @@ model = SequenceReconstructionModel.from_file("blochsim_phantoms/mouse_spsp.nc")
 
 **Limits:**
 
-- One simulation runs at a time.
+- One job (simulation, sweep or PSF) runs at a time.
 - Phantoms are limited to 8 million voxels.
 - `simulate` refuses studies estimated to take more than 4 hours.
 - Simulation time grows with the number of voxels, so start small: tens of
@@ -132,4 +188,11 @@ Build the default 13C pyruvate mouse (shape 24×24×40) and the
 "c13_spsp_epi_mouse_7t" sequence example with 6 frames. Run check_study and
 explain the warnings, then simulate it as mouse_spsp.nc and tell me when
 pyruvate, lactate and alanine peak. Show me render_simulation.
+```
+
+```text
+Analyze mouse_spsp.nc in the kidneys: what is the lactate/pyruvate AUC ratio?
+Then sweep the lactate flip angle (sequence.parameters.metabolites[1].
+flip_angle_deg) over 10, 20, 30, 45 and 60 degrees and tell me which gives
+the largest kidney lactate AUC.
 ```
