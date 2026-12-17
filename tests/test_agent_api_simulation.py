@@ -17,6 +17,14 @@ def _vials():
     return design
 
 
+def _hp_vials():
+    """The vials hyperpolarized 10 000-fold above thermal equilibrium."""
+    design = _vials()
+    for shape in design["shapes"]:
+        shape["initial_mz"] = 1e4
+    return design
+
+
 def _sequence(name, **parameters):
     design = sequences.default_sequence(name, "C13")
     design["parameters"].update(parameters)
@@ -95,7 +103,7 @@ def test_check_study_warns_when_the_fov_dwarfs_the_object():
 
 def test_hyperpolarization_budget_flags_a_depleting_train():
     report = simulation.check_study(
-        _vials(), _sequence("flash", flip_angle_deg=30.0, fov_m=[0.05, 0.05])
+        _hp_vials(), _sequence("flash", flip_angle_deg=30.0, fov_m=[0.05, 0.05])
     )
     (carrier,) = report["hyperpolarization_budget"]["per_carrier"]
     assert carrier["excitations"] == 64
@@ -104,10 +112,19 @@ def test_hyperpolarization_budget_flags_a_depleting_train():
 
 
 def test_a_single_90_degree_fid_is_not_a_depletion_warning():
-    report = simulation.check_study(_vials(), _sequence("slice_fid"))
+    report = simulation.check_study(_hp_vials(), _sequence("slice_fid"))
     assert "hyperpolarized" not in _messages(report["warnings"])
     (carrier,) = report["hyperpolarization_budget"]["per_carrier"]
     assert carrier["mz_at_last_excitation_fraction"] == 1.0
+
+
+def test_thermal_vials_are_not_hyperpolarized():
+    report = simulation.check_study(
+        _vials(), _sequence("flash", flip_angle_deg=30.0, fov_m=[0.05, 0.05])
+    )
+    assert report["phantom"]["hyperpolarized"] is False
+    assert "hyperpolarization_budget" not in report
+    assert "hyperpolarized" not in _messages(report["warnings"])
 
 
 def test_check_study_collects_invalid_inputs_of_both_sides():
@@ -214,7 +231,11 @@ def test_mouse_spsp_epi_series_has_a_time_course_per_metabolite(output_dir):
     assert report["ok"], report["errors"]
     assert report["phantom"]["hyperpolarized"]
     assert "Bicarbonate" in _messages(report["warnings"])
-    assert report["bolus_timing"]["kidney_pools_signal"]["Pyruvate"]["peak_time_s"] > 0
+    kidney = report["bolus_timing"]["kidney_pools_signal"]
+    assert kidney["Pyruvate"]["peak_time_s"] > 0
+    # measured at the last readout (~9 s), not at the preview's end minutes later
+    assert "end_fraction_of_peak" not in kidney["Lactate"]
+    assert kidney["Lactate"]["fraction_of_peak_at_last_readout"] > 0.1
 
     result = server.simulate_study(
         "mouse.nc", phantom=phantom, sequence=sequence, wait_s=200
@@ -274,3 +295,23 @@ def test_mcp_server_exposes_simulation_tools(output_dir):
     contents = picture[0] if isinstance(picture, tuple) else picture
     contents = getattr(contents, "content", contents)
     assert [getattr(item, "type", None) for item in contents] == ["image", "text"]
+
+
+def test_mcp_server_reports_why_a_tool_refused(output_dir):
+    pytest.importorskip("mcp")
+    (output_dir / "taken.nc").write_bytes(b"")
+
+    async def run():
+        app = server.build_server()
+        return await app.call_tool(
+            "simulate",
+            {
+                "filename": "taken.nc",
+                "phantom": _vials(),
+                "sequence": _sequence("slice_fid"),
+            },
+        )
+
+    # The MCP SDK hides the text of unexpected exceptions from the client.
+    with pytest.raises(Exception, match="pass overwrite=true"):
+        asyncio.run(run())

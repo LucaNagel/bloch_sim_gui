@@ -11,6 +11,7 @@ name from that directory or by absolute path.
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 from pathlib import Path
@@ -659,38 +660,75 @@ def _image_class():
     return Image
 
 
+def _tool_error_class():
+    try:  # mcp >= 2
+        from mcp.server.mcpserver.exceptions import ToolError
+    except ImportError:  # mcp 1.x
+        from mcp.server.fastmcp.exceptions import ToolError
+    return ToolError
+
+
+# Failures a tool raises on purpose for bad input (an existing file, a missing
+# path, an unknown name): their text tells the assistant what to change.
+ANTICIPATED_ERRORS = (ValueError, LookupError, FileNotFoundError)
+
+
+def _report_anticipated_errors(function, tool_error):
+    """Raise anticipated failures as ``tool_error`` so the client sees the text.
+
+    The MCP SDK (2.x) shows the client only "Error executing tool <name>" for
+    any other exception and keeps the message on the server.
+    """
+
+    @functools.wraps(function)
+    def wrapper(*args, **kwargs):
+        try:
+            return function(*args, **kwargs)
+        except ANTICIPATED_ERRORS as error:
+            raise tool_error(str(error) or type(error).__name__) from error
+
+    return wrapper
+
+
 def build_server():
     MCPServer = _load_server_class()
     server = MCPServer("blochsimulator", instructions=INSTRUCTIONS)
+    tool_error = _tool_error_class()
 
-    @server.tool()
+    def tool():
+        def register(function):
+            return server.tool()(_report_anticipated_errors(function, tool_error))
+
+        return register
+
+    @tool()
     def get_phantom_schema() -> Dict[str, Any]:
         """JSON Schema of a phantom design, with units and limits per field."""
         return phantom_design_schema()
 
-    @server.tool()
+    @tool()
     def list_nuclei(field_strength_t: Optional[float] = None) -> List[Dict[str, Any]]:
         """Supported nuclei: gyromagnetic ratio, spin, default compound, and
         the Larmor frequency when field_strength_t (tesla) is given."""
         return catalog.list_nuclei(field_strength_t)
 
-    @server.tool()
+    @tool()
     def list_compounds(nucleus: Optional[str] = None) -> List[Dict[str, Any]]:
         """Curated compounds (H1, C13, P31) with absolute chemical shift (ppm),
         T1, T2* and literature sources. Omit nucleus to list all."""
         return catalog.list_compounds(nucleus)
 
-    @server.tool()
+    @tool()
     def list_examples() -> List[Dict[str, Any]]:
         """Example phantom designs that the simulator's tests load and simulate."""
         return catalog.list_examples()
 
-    @server.tool()
+    @tool()
     def get_example(name: str) -> Dict[str, Any]:
         """One example: title, description and the full design."""
         return catalog.get_example(name)
 
-    @server.tool()
+    @tool()
     def default_phantom(
         nucleus: str,
         field_strength_t: float,
@@ -701,7 +739,7 @@ def build_server():
             nucleus, field_strength_t, spectral_reference_ppm
         )
 
-    @server.tool()
+    @tool()
     def validate_phantom(design: Dict[str, Any], build: bool = False) -> Dict[str, Any]:
         """Check a phantom design. Returns valid, errors and warnings (each
         with a field path, message and suggestion) and a summary with voxel
@@ -709,7 +747,7 @@ def build_server():
         rasterizes small designs (up to 300k voxels) as before a simulation."""
         return validate_phantom_design(design, build=build)
 
-    @server.tool()
+    @tool()
     def save_phantom(
         design: Dict[str, Any], filename: str, overwrite: bool = False
     ) -> Dict[str, Any]:
@@ -718,7 +756,7 @@ def build_server():
         directory; filename must be a bare name such as 'tumour.npz'."""
         return save_phantom_file(design, filename, overwrite)
 
-    @server.tool()
+    @tool()
     def load_phantom(path: str) -> Dict[str, Any]:
         """Read a phantom file (.npz, .h5, .hdf5, .nc): a bare name is looked
         up in the output directory, otherwise give an absolute path. Returns
@@ -727,7 +765,7 @@ def build_server():
         validate_phantom) or kind "mouse" (edit with validate_mouse_phantom)."""
         return load_phantom_report(resolve_phantom_path(path))
 
-    @server.tool()
+    @tool()
     def render_phantom(
         design: Optional[Dict[str, Any]] = None,
         path: Optional[str] = None,
@@ -746,7 +784,7 @@ def build_server():
             return text
         return [_image_class()(data=png, format="png"), text]
 
-    @server.tool()
+    @tool()
     def get_mouse_schema() -> Dict[str, Any]:
         """Mouse perfusion phantom: every configuration field with unit,
         default and meaning; compounds per nucleus with their pools
@@ -754,7 +792,7 @@ def build_server():
         not modelled (e.g. bicarbonate)."""
         return mouse.mouse_phantom_schema()
 
-    @server.tool()
+    @tool()
     def default_mouse_phantom(
         nucleus: str = "C13",
         compound: Optional[str] = None,
@@ -765,7 +803,7 @@ def build_server():
         (none = tissue water, contrast_agent = Gd DCE)."""
         return mouse.default_mouse_phantom(nucleus, compound, field_strength_t)
 
-    @server.tool()
+    @tool()
     def validate_mouse_phantom(design: Dict[str, Any]) -> Dict[str, Any]:
         """Check a mouse design (only the fields you change are needed).
         Returns valid, errors and warnings with field paths, and a summary:
@@ -773,7 +811,7 @@ def build_server():
         absolute ppm and offset Hz, kPL/kPA per organ, excretion."""
         return mouse.validate_mouse_phantom(design)
 
-    @server.tool()
+    @tool()
     def save_mouse_phantom(
         design: Dict[str, Any], filename: str, overwrite: bool = False
     ) -> Dict[str, Any]:
@@ -782,7 +820,7 @@ def build_server():
         bare name such as 'mouse_pyruvate.npz'."""
         return save_mouse_phantom_file(design, filename, overwrite)
 
-    @server.tool()
+    @tool()
     def render_mouse_phantom(
         design: Optional[Dict[str, Any]] = None,
         path: Optional[str] = None,
@@ -800,20 +838,20 @@ def build_server():
             return text
         return [_image_class()(data=png, format="png"), text]
 
-    @server.tool()
+    @tool()
     def list_sequences() -> List[Dict[str, Any]]:
         """Sequences the simulator can build: name, kind (imaging,
         spectroscopy, ...), one-line summary and the GUI source name."""
         return sequences.list_sequences()
 
-    @server.tool()
+    @tool()
     def get_sequence_schema(sequence: str) -> Dict[str, Any]:
         """JSON Schema of a design for one sequence: every parameter with
         type, default and unit, the scanner limits, and the builder's full
         documentation in x-builder-documentation."""
         return sequences.sequence_design_schema(sequence)
 
-    @server.tool()
+    @tool()
     def default_sequence(
         sequence: str, nucleus: Optional[str] = None
     ) -> Dict[str, Any]:
@@ -821,17 +859,17 @@ def build_server():
         nucleus defaults to H1 (C13 for spsp_epi)."""
         return sequences.default_sequence(sequence, nucleus)
 
-    @server.tool()
+    @tool()
     def list_sequence_examples() -> List[Dict[str, Any]]:
         """Example sequence designs that the simulator's tests build."""
         return sequences.list_sequence_examples()
 
-    @server.tool()
+    @tool()
     def get_sequence_example(name: str) -> Dict[str, Any]:
         """One sequence example: title, description and the full design."""
         return sequences.get_sequence_example(name)
 
-    @server.tool()
+    @tool()
     def validate_sequence(design: Dict[str, Any]) -> Dict[str, Any]:
         """Check a sequence design by building it and running the Pulseq
         timing check. Returns valid, errors and warnings (field path,
@@ -843,7 +881,7 @@ def build_server():
         resolution per metabolite."""
         return sequences.validate_sequence_design(design)
 
-    @server.tool()
+    @tool()
     def save_sequence(
         design: Dict[str, Any], filename: str, overwrite: bool = False
     ) -> Dict[str, Any]:
@@ -852,14 +890,14 @@ def build_server():
         output directory; filename must be a bare name like 'flash.seq'."""
         return save_sequence_file(design, filename, overwrite)
 
-    @server.tool()
+    @tool()
     def load_sequence(path: str) -> Dict[str, Any]:
         """Read a .seq file (bare name: output directory; else absolute
         path): summary of timing, RF, gradients and ADC, plus the editable
         design when it was written by save_sequence."""
         return sequences.load_sequence_report(resolve_sequence_path(path))
 
-    @server.tool()
+    @tool()
     def render_sequence(
         design: Optional[Dict[str, Any]] = None,
         path: Optional[str] = None,
@@ -880,7 +918,7 @@ def build_server():
             return text
         return [_image_class()(data=png, format="png"), text]
 
-    @server.tool()
+    @tool()
     def check_study(
         phantom: Optional[Dict[str, Any]] = None,
         phantom_path: Optional[str] = None,
@@ -898,7 +936,7 @@ def build_server():
         hyperpolarization_budget, bolus_timing and runtime.estimated_s."""
         return check_study_report(phantom, phantom_path, sequence, sequence_path)
 
-    @server.tool()
+    @tool()
     def simulate(
         filename: str,
         phantom: Optional[Dict[str, Any]] = None,
@@ -934,19 +972,19 @@ def build_server():
             overwrite,
         )
 
-    @server.tool()
+    @tool()
     def simulation_status(job_id: str, wait_s: float = 30.0) -> Dict[str, Any]:
         """Progress of a simulation job (waits up to wait_s for it to end):
         status starting/running/done/failed/cancelled, progress, eta_s; when
         done, result_path and the summary."""
         return simulation_status_report(job_id, wait_s)
 
-    @server.tool()
+    @tool()
     def cancel_simulation(job_id: str) -> Dict[str, Any]:
         """Stop a running simulation job."""
         return cancel_simulation_job(job_id)
 
-    @server.tool()
+    @tool()
     def render_simulation(
         path: Optional[str] = None,
         job_id: Optional[str] = None,

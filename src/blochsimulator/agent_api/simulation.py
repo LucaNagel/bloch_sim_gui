@@ -605,11 +605,19 @@ def _rf_flips(study: Study) -> List[Tuple[float, float, float]]:
     return flips
 
 
+# Initial Mz above this multiple of thermal equilibrium counts as hyperpolarized.
+# Every spectral phantom carries initial Mz maps (ones when thermal), and a
+# field or nucleus change rescales them by a modest thermal-polarization ratio.
+HYPERPOLARIZED_MZ_FACTOR = 2.0
+
+
 def _hyperpolarized(study: Study) -> bool:
-    """HP: X-nucleus injections (dynamic phantoms) or explicit initial Mz."""
-    phantom = study.phantom
-    if getattr(phantom, "initial_mz_maps", None):
-        return True
+    """HP: X-nucleus injections (dynamic phantoms) or initial Mz above thermal."""
+    maps = getattr(study.phantom, "initial_mz_maps", None) or {}
+    for values in maps.values():
+        values = np.asarray(values)
+        if values.size and float(np.max(values)) > HYPERPOLARIZED_MZ_FACTOR:
+            return True
     return study.dynamic and study.nucleus != "H1"
 
 
@@ -650,6 +658,24 @@ def _hp_budget(study: Study, peaks) -> Optional[Dict[str, Any]]:
     }
 
 
+def _fraction_at_last_readout(summary, courses, last_s: float) -> None:
+    """Replace the preview's end fraction by the fraction at the last readout.
+
+    curve_summary measures ``end_fraction_of_peak`` at the end of the
+    phantom's preview window, which can be minutes after the acquisition.
+    """
+    pools = summary.get("kidney_pools_signal") or {}
+    times = np.asarray(courses["times_s"], dtype=float)
+    for name, value in pools.items():
+        value.pop("end_fraction_of_peak", None)
+        if "peak_time_s" not in value:
+            continue
+        curve = np.asarray(courses["kidney_pools"][name], dtype=float)
+        peak = float(curve[int(np.argmax(curve))])
+        at_last = float(np.interp(last_s, times, curve))
+        value["fraction_of_peak_at_last_readout"] = round(at_last / peak, 3)
+
+
 def _bolus_timing(study: Study) -> Tuple[Optional[Dict[str, Any]], List]:
     phantom = study.phantom
     warnings: List[Dict[str, Any]] = []
@@ -658,13 +684,15 @@ def _bolus_timing(study: Study) -> Tuple[Optional[Dict[str, Any]], List]:
     ):
         return None, warnings
     try:
-        summary = mouse.curve_summary(mouse.organ_time_courses(phantom, n_times=240))
+        courses = mouse.organ_time_courses(phantom, n_times=240)
+        summary = mouse.curve_summary(courses)
     except Exception:  # preview curves are optional
         return None, warnings
     duration = float(study.program.duration_s)
     adcs = study.program.adc_events
     first = float(adcs[0].start_s) if adcs else 0.0
     last = float(adcs[-1].end_s) if adcs else duration
+    _fraction_at_last_readout(summary, courses, last)
     info = {
         "acquisition_window_s": [round(first, 2), round(last, 2)],
         "kidney_pools_signal": summary.get("kidney_pools_signal"),
