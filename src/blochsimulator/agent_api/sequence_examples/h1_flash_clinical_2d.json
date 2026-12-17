@@ -1,0 +1,29 @@
+{
+  "title": "1H FLASH, clinical gradients",
+  "description": "2D spoiled gradient echo for a head-sized FOV on a clinical 3 T gradient system (40 mT/m, 150 T/m/s): 128x128, 3 mm slice, TE 4 ms, TR 10 ms, 15\u00b0 flip.",
+  "design": {
+    "schema_version": 1,
+    "sequence": "flash",
+    "nucleus": "H1",
+    "scanner": {
+      "max_grad_mtm": 40,
+      "max_slew_tms": 150
+    },
+    "parameters": {
+      "fov_m": [
+        0.22,
+        0.22
+      ],
+      "matrix": [
+        128,
+        128
+      ],
+      "slice_thickness_m": 0.003,
+      "sampling_bandwidth_hz": 50000,
+      "echo_time_s": 0.004,
+      "repetition_time_s": 0.01,
+      "flip_angle_deg": 15,
+      "rf_duration_s": 0.002
+    }
+  }
+}

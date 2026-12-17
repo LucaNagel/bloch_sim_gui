@@ -275,12 +275,16 @@ def _spectral_spatial_schedule_variants(
     encoding_frame: EncodingFrame,
     scanner_parameters,
     nucleus: str,
+    allow_step_frequency: bool = False,
 ):
     """Return the library, schedule, warnings and one RF variant per step.
 
     Every expanded schedule step becomes one slice-selective SPSP event at
     the schedule's flip angle. Builders choose a variant per frame or per
-    excitation and must label the excitation with its schedule index.
+    excitation and must label the excitation with its schedule index. Each
+    variant carries the carrier ``frequency_offset_hz`` of its step (the
+    global RF offset unless the step sets its own); only builders that pass
+    ``allow_step_frequency`` move the RF and receiver per step.
     """
     if normalize_rf_pulse_type(rf_pulse_type) != "spectral_spatial":
         raise ValueError(
@@ -303,7 +307,15 @@ def _spectral_spatial_schedule_variants(
         ),
     )
     rf_variants = []
-    for schedule_index, entry in enumerate(pulse_schedule.expanded_entries()):
+    expanded_entries = pulse_schedule.expanded_entries()
+    if not allow_step_frequency and any(
+        entry.frequency_offset_hz is not None for entry in expanded_entries
+    ):
+        raise ValueError(
+            "per-step SPSP frequency_offset_hz is only supported by the EPI "
+            "builder; use rf_frequency_offset_hz instead"
+        )
+    for schedule_index, entry in enumerate(expanded_entries):
         pulse = pulse_library.get(entry.pulse_id)
         entry_flip_angle_deg = entry.effective_flip_angle_deg(pulse)
         events, duration_s, effective_tbw, _ = _make_slice_selective_rf_events(
@@ -337,6 +349,18 @@ def _spectral_spatial_schedule_variants(
                 "duration_s": duration_s,
                 "tbw": effective_tbw,
                 "flip_angle_deg": entry_flip_angle_deg,
+                "frequency_offset_hz": float(
+                    rf_frequency_offset_hz
+                    if entry.frequency_offset_hz is None
+                    else entry.frequency_offset_hz
+                ),
+                # The receiver follows only an explicit step frequency, so
+                # schedules without one keep today's demodulation.
+                "receiver_frequency_offset_hz": float(
+                    0.0
+                    if entry.frequency_offset_hz is None
+                    else entry.frequency_offset_hz
+                ),
             }
         )
     return pulse_library, pulse_schedule, schedule_warnings, rf_variants
@@ -402,6 +426,18 @@ def _set_spectral_spatial_schedule_definitions(
         "SPSPSchedulePulseDurations",
         [pulse_library.get(entry.pulse_id).duration_s for entry in expanded],
     )
+    if any(entry.frequency_offset_hz is not None for entry in expanded):
+        sequence.set_definition(
+            "SPSPScheduleFrequencyOffsetsHz",
+            [
+                float(
+                    0.0
+                    if entry.frequency_offset_hz is None
+                    else entry.frequency_offset_hz
+                )
+                for entry in expanded
+            ],
+        )
     sequence.set_definition("SPSPScheduleFrameIndices", list(frame_schedule_indices))
     sequence.set_definition(
         "SPSPScheduleFramePulseIDs",
@@ -3000,6 +3036,7 @@ def make_pulseq_epi(
                 encoding_frame=encoding_frame,
                 scanner_parameters=scanner_parameters,
                 nucleus=nucleus,
+                allow_step_frequency=True,
             )
         )
         rf_pulse_type = "spectral_spatial"
@@ -3040,6 +3077,8 @@ def make_pulseq_epi(
                 "duration_s": actual_rf_duration_s,
                 "tbw": effective_rf_tbw,
                 "flip_angle_deg": float(flip_angle),
+                "frequency_offset_hz": float(rf_frequency_offset_hz),
+                "receiver_frequency_offset_hz": 0.0,
             }
             for index, ((rf_event, logical_gz), flip_angle) in enumerate(
                 zip(rf_events, flip_angle_schedule_deg)
@@ -3410,10 +3449,10 @@ def make_pulseq_epi(
                     rf_raster_s=system.rf_raster_time,
                     gradient_raster_s=system.grad_raster_time,
                 )
-                rf_for_slice.freq_offset = rf_frequency_offset_hz
+                step_frequency_hz = variant["frequency_offset_hz"]
+                rf_for_slice.freq_offset = step_frequency_hz
                 rf_for_slice.phase_offset = (
-                    np.deg2rad(rf_phase_deg)
-                    - 2 * np.pi * rf_frequency_offset_hz * rf_center
+                    np.deg2rad(rf_phase_deg) - 2 * np.pi * step_frequency_hz * rf_center
                 )
             else:
                 logical_slice_amplitude = float(gz.amplitude) * slice_sign
@@ -3453,12 +3492,30 @@ def make_pulseq_epi(
             sequence.add_block(gx_pre, gy_pre, variant["gz_rephase"])
             if variant["te_delay"]:
                 sequence.add_block(pp.make_delay(variant["te_delay"]))
+            receiver_frequency_hz = variant["receiver_frequency_offset_hz"]
             for line in range(n_y):
                 reverse = strategy == "bipolar" and line % 2 == 1
                 readout = gx_reverse if reverse else gx
-                adc.freq_offset = -read_frequency_hz if reverse else read_frequency_hz
+                adc.freq_offset = receiver_frequency_hz + (
+                    -read_frequency_hz if reverse else read_frequency_hz
+                )
+                # A per-step receiver frequency keeps demodulating in the
+                # frame of the excitation: its phase advances by the carrier
+                # phase accumulated since the excitation centre.
+                receiver_phase_deg = (
+                    360.0
+                    * receiver_frequency_hz
+                    * (
+                        variant["actual_te"]
+                        + (line - center_line)
+                        * (readout_block_duration + blip_duration)
+                    )
+                    if receiver_frequency_hz
+                    else 0.0
+                )
                 adc.phase_offset = pulseq_phase_offset_rad(
                     rf_phase_deg
+                    + receiver_phase_deg
                     + 360.0 * (-n_y / 2 + line) * delta_ky * phase_offset_m,
                     frequency_offset_hz=adc.freq_offset,
                     event_center_s=adc_center,

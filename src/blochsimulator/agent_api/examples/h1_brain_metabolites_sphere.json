@@ -1,0 +1,32 @@
+{
+  "title": "1H brain-metabolite sphere at 3 T",
+  "description": "MRS phantom: a 60 mm sphere with NAA, creatine and choline in a 100 mm FOV, reference at water (4.7 ppm). Ratios roughly like healthy grey matter.",
+  "design": {
+    "schema_version": 1,
+    "name": "Brain metabolite sphere",
+    "shape": [32, 32, 32],
+    "fov_m": [0.1, 0.1, 0.1],
+    "field_strength_t": 3.0,
+    "nucleus": "H1",
+    "spectral_reference_ppm": 4.7,
+    "spectral_window_center_ppm": 2.6,
+    "spectral_bandwidth_ppm": 4.0,
+    "spectral_points": 1024,
+    "supersampling_enabled": true,
+    "supersampling_factor": 2,
+    "shapes": [
+      {
+        "name": "Sphere",
+        "kind": "ellipsoid",
+        "center": [0.5, 0.5, 0.5],
+        "size": [0.6, 0.6, 0.6],
+        "t1_s": 1.3,
+        "peaks": [
+          {"name": "NAA", "amplitude": 12.5, "frequency_ppm": -2.69, "t2_star_s": 0.0603, "t1_s": 1.38},
+          {"name": "Creatine", "amplitude": 10.0, "frequency_ppm": -1.67, "t2_star_s": 0.0784, "t1_s": 1.38},
+          {"name": "Choline", "amplitude": 3.0, "frequency_ppm": -1.48, "t2_star_s": 0.074, "t1_s": 1.06}
+        ]
+      }
+    ]
+  }
+}

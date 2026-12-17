@@ -340,6 +340,107 @@ def test_epi_schedule_rejects_variable_flip_angles():
         _scheduled_epi(schedule, library, variable_flip_angle=True)
 
 
+def test_schedule_step_frequency_round_trips_and_is_epi_only():
+    entry = SpectralSpatialScheduleEntry(
+        "pyruvate-pulse", flip_angle_deg=10.0, frequency_offset_hz=919.8
+    )
+    assert entry.to_dict()["frequency_offset_hz"] == pytest.approx(919.8)
+    assert SpectralSpatialScheduleEntry.from_mapping(entry.to_dict()) == entry
+    # Steps without a frequency keep the previous serialized form.
+    assert "frequency_offset_hz" not in SpectralSpatialScheduleEntry("p").to_dict()
+    with pytest.raises(ValueError, match="frequency_offset_hz"):
+        SpectralSpatialScheduleEntry("p", frequency_offset_hz=float("nan"))
+
+    library, schedule = _library_and_schedule()
+    stepped = SpectralSpatialSchedule(
+        [
+            SpectralSpatialScheduleEntry(
+                item.pulse_id,
+                flip_angle_deg=10.0,
+                frequency_offset_hz=0.0 if index == 0 else 395.0,
+            )
+            for index, item in enumerate(schedule.entries)
+        ]
+    )
+    sequence = _scheduled_epi(stepped, library, n_slices=1, repetitions=2)
+    assert sequence.definitions["SPSPScheduleFrequencyOffsetsHz"] == [0.0, 395.0]
+    assert (
+        "SPSPScheduleFrequencyOffsetsHz"
+        not in _scheduled_epi(schedule, library, n_slices=1, repetitions=2).definitions
+    )
+    with pytest.raises(ValueError, match="only supported by the EPI"):
+        make_pulseq_flash(
+            matrix=(4, 4),
+            slice_thickness_m=30e-3,
+            echo_time_s=8e-3,
+            repetition_time_s=20e-3,
+            repetitions=2,
+            rf_pulse_type="spectral_spatial",
+            rf_spectral_spatial_library=library.to_dict(),
+            rf_spectral_spatial_schedule=stepped.to_dict(),
+            nucleus="C13",
+            scanner_parameters=ScannerParameters(),
+        )
+
+
+def _off_resonant_epi_image(tmp_path, *, band_hz, step_hz, phantom_hz):
+    library = SpectralSpatialPulseLibrary()
+    pulse_id = library.add(_pulse("Metabolite", center_hz=band_hz), pulse_id="m")
+    schedule = SpectralSpatialSchedule(
+        [
+            SpectralSpatialScheduleEntry(
+                pulse_id, flip_angle_deg=20.0, frequency_offset_hz=step_hz
+            )
+        ]
+    )
+    shape = (8, 8)
+    sequence = _scheduled_epi(
+        schedule,
+        library,
+        matrix=shape,
+        n_slices=1,
+        repetitions=1,
+        echo_time_s=25e-3,
+        sampling_bandwidth_hz=20000.0,
+    )
+    path = Path(tmp_path) / f"epi_{band_hz:g}_{step_hz}.seq"
+    sequence.write(path, v141_compat=True)
+    pd = np.zeros(shape)
+    pd[2, 5] = 1.0
+    phantom = Phantom(
+        shape=shape,
+        fov=(0.08, 0.08),
+        t1_map=np.full(shape, 1e9),
+        t2_map=np.full(shape, 1e9),
+        pd_map=pd,
+        chemical_shift_map=np.full(shape, phantom_hz),
+    )
+    result = BlochSimulator(use_parallel=False).simulate_sequence(
+        load_pulseq(path), phantom
+    )
+    return np.abs(result.reconstruct_cartesian(result.cartesian_acquisition))
+
+
+def test_epi_step_frequency_images_an_off_resonant_metabolite_unshifted(tmp_path):
+    offset_hz = 400.0
+    reference = _off_resonant_epi_image(
+        tmp_path, band_hz=0.0, step_hz=None, phantom_hz=0.0
+    )
+    stepped = _off_resonant_epi_image(
+        tmp_path, band_hz=0.0, step_hz=offset_hz, phantom_hz=offset_hz
+    )
+    carrier_only = _off_resonant_epi_image(
+        tmp_path, band_hz=offset_hz, step_hz=None, phantom_hz=offset_hz
+    )
+
+    peak = np.unravel_index(reference.argmax(), reference.shape)
+    assert np.unravel_index(stepped.argmax(), stepped.shape) == peak
+    np.testing.assert_allclose(stepped, reference, atol=2e-3 * reference.max())
+    # Exciting the same metabolite with the receiver on the reference
+    # frequency displaces it along the EPI phase-encoding direction.
+    assert np.unravel_index(carrier_only.argmax(), carrier_only.shape) != peak
+
+
 def test_fast_preview_matches_single_pulse_profile_and_propagates_complex_state():
     pulse = _pulse()
     library = SpectralSpatialPulseLibrary({"p": pulse})

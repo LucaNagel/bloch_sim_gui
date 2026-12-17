@@ -14,7 +14,7 @@ from typing import Mapping, Sequence
 from uuid import uuid4
 
 import numpy as np
-from scipy.signal import freqz, minimum_phase, remez
+from scipy.signal import firls, freqz, minimum_phase, remez
 
 from ..units import NUCLEUS_GAMMA_HZ_PER_T, hz_to_ppm, ppm_to_hz
 
@@ -490,7 +490,9 @@ class SpectralSpatialScheduleEntry:
     strongest pass band and ``amplitude_scale`` is informational only. If it is
     ``None``, the pulse reference waveform is multiplied by
     ``amplitude_scale``. ``repeat_count`` expands adjacent uses before cyclic
-    schedule selection.
+    schedule selection. ``frequency_offset_hz`` (optional, EPI only) moves
+    the RF carrier and the receiver of this step to that offset from the
+    sequence reference; ``None`` keeps the builder's global RF offset.
     """
 
     pulse_id: str
@@ -501,6 +503,7 @@ class SpectralSpatialScheduleEntry:
     enabled: bool = True
     repeat_count: int = 1
     entry_id: str = field(default_factory=lambda: _stable_id("step"))
+    frequency_offset_hz: float | None = None
 
     def __post_init__(self) -> None:
         if not str(self.pulse_id).strip():
@@ -522,6 +525,11 @@ class SpectralSpatialScheduleEntry:
         if repeat_count < 1 or repeat_count != self.repeat_count:
             raise ValueError("schedule repeat_count must be a positive integer")
         object.__setattr__(self, "repeat_count", repeat_count)
+        if self.frequency_offset_hz is not None:
+            frequency_offset_hz = float(self.frequency_offset_hz)
+            if not np.isfinite(frequency_offset_hz):
+                raise ValueError("schedule frequency_offset_hz must be finite or None")
+            object.__setattr__(self, "frequency_offset_hz", frequency_offset_hz)
         object.__setattr__(self, "pulse_id", str(self.pulse_id).strip())
         object.__setattr__(self, "entry_id", str(self.entry_id).strip())
         object.__setattr__(self, "display_name", str(self.display_name))
@@ -553,6 +561,11 @@ class SpectralSpatialScheduleEntry:
             ),
             "enabled": bool(self.enabled),
             "repeat_count": int(self.repeat_count),
+            **(
+                {}
+                if self.frequency_offset_hz is None
+                else {"frequency_offset_hz": float(self.frequency_offset_hz)}
+            ),
         }
 
     @classmethod
@@ -1052,6 +1065,24 @@ def _spectral_weights(bands, stopbands, count, sampling_rate_hz, phase_type):
     return np.asarray(result, dtype=np.complex128)
 
 
+_SPATIAL_DESIGN_MAX_TAPS = 2047
+_SPATIAL_STOP_SEGMENTS = 16
+# Largest |sample| allowed relative to the larger of its two neighbours
+# (the envelope ends count their single neighbour).
+_SPATIAL_MAX_NEIGHBOUR_RATIO = 1.5
+
+
+def _max_neighbour_ratio(samples) -> float:
+    """Largest ratio of a sample's magnitude to its larger neighbour's."""
+    magnitude = np.abs(np.asarray(samples))
+    if magnitude.size < 2:
+        return 1.0
+    padded = np.concatenate(([0.0], magnitude, [0.0]))
+    neighbour = np.maximum(padded[:-2], padded[2:])
+    tiny = np.finfo(float).tiny + 1e-12 * float(magnitude.max())
+    return float(np.max(magnitude / np.maximum(neighbour, tiny)))
+
+
 def _design_spatial_subpulse(
     sample_count,
     *,
@@ -1070,20 +1101,111 @@ def _design_spatial_subpulse(
             "spatial transition/TBW cannot be represented on the RF raster; "
             "increase subpulse duration or reduce the spatial TBW"
         )
-    try:
-        envelope = remez(
-            sample_count,
-            (0.0, pass_edge, stop_edge, 0.5),
-            (1.0, 0.0),
-            weight=(1.0 / passband_ripple, 1.0 / stopband_ripple),
-            fs=1.0,
-            maxiter=200,
-        )
-    except ValueError as exc:
+    # A plain Parks-McClellan (remez) design has an equiripple stop band out
+    # to the raster Nyquist rate. Sidelobes that never decay correspond to an
+    # impulse at each end of the filter: for long subpulses (hundreds of RF
+    # samples, pass band a few thousandths of the raster rate) remez put
+    # one-sample spikes of 15-180x the neighbouring amplitude at every
+    # gradient plateau edge. They set the reported peak B1 while adding
+    # almost no flip angle.
+    #
+    # Two spike-free candidates are designed instead and the one that better
+    # meets the ripple specification is kept:
+    #   * minimax with a stop-band weight rising as (f / stop_edge)^2, so the
+    #     far sidelobes decay and the ends stay smooth; it reaches feasible
+    #     specifications like plain remez;
+    #   * weighted least squares (as Pauly's ``dzls`` in the Larson SPSP
+    #     toolbox), which balances pass- and stop-band error better when the
+    #     specification cannot be met.
+    # Both are designed on at most _SPATIAL_DESIGN_MAX_TAPS samples (odd, as
+    # firls needs) and interpolated onto the RF raster over the same subpulse
+    # duration; the pass band and transition sit far below the design Nyquist
+    # rate, so the interpolation leaves the slice profile unchanged.
+    design_count = min(int(sample_count), _SPATIAL_DESIGN_MAX_TAPS)
+    if design_count % 2 == 0:
+        design_count += 1
+    design_scale = sample_count / design_count
+    design_pass = pass_edge * design_scale
+    design_stop = stop_edge * design_scale
+    if not design_stop < 0.5:
         raise ValueError(
-            "spatial equiripple subpulse design did not converge; increase the "
-            "subpulse duration or transition width"
-        ) from exc
+            "spatial transition/TBW cannot be represented on the RF raster; "
+            "increase subpulse duration or reduce the spatial TBW"
+        )
+    design_times = (np.arange(design_count) + 0.5) / design_count
+    sample_times = (np.arange(sample_count) + 0.5) / sample_count
+    metric_kwargs = {
+        "time_bandwidth_product": time_bandwidth_product,
+        "slice_thickness_m": slice_thickness_m,
+        "transition_width_m": transition_width_m,
+        "passband_ripple": passband_ripple,
+        "stopband_ripple": stopband_ripple,
+    }
+
+    def resampled(taps):
+        taps = np.asarray(taps, dtype=float)
+        if design_count == sample_count:
+            return taps
+        return np.interp(sample_times, design_times, taps)
+
+    candidates = []
+    stop_edges = np.geomspace(design_stop, 0.5, _SPATIAL_STOP_SEGMENTS + 1)
+    remez_bands = [0.0, design_pass]
+    remez_weights = [1.0 / passband_ripple]
+    for segment, (lower, upper) in enumerate(zip(stop_edges[:-1], stop_edges[1:])):
+        # remez needs strictly increasing edges between adjacent bands.
+        remez_bands += [lower * (1 + 1e-9) if segment else lower, upper]
+        remez_weights.append((lower / design_stop) ** 2 / stopband_ripple)
+    try:
+        candidates.append(
+            resampled(
+                remez(
+                    design_count,
+                    remez_bands,
+                    [1.0] + [0.0] * _SPATIAL_STOP_SEGMENTS,
+                    weight=remez_weights,
+                    fs=1.0,
+                    maxiter=500,
+                )
+            )
+        )
+    except ValueError:
+        pass
+    try:
+        candidates.append(
+            resampled(
+                firls(
+                    design_count,
+                    (0.0, design_pass, design_stop, 0.5),
+                    (1.0, 1.0, 0.0, 0.0),
+                    weight=(1.0 / passband_ripple**2, 1.0 / stopband_ripple**2),
+                    fs=1.0,
+                )
+            )
+        )
+    except ValueError:
+        pass
+    best = None
+    for candidate in candidates:
+        total = float(np.sum(candidate))
+        if not np.isfinite(total) or abs(total) <= np.finfo(float).eps:
+            continue
+        candidate = candidate / total
+        if _max_neighbour_ratio(candidate) > _SPATIAL_MAX_NEIGHBOUR_RATIO:
+            continue
+        metrics = _spatial_response_metrics(candidate, **metric_kwargs)
+        excess = max(
+            metrics["spatial_passband_max_error"] / passband_ripple,
+            metrics["spatial_stopband_max_amplitude"] / stopband_ripple,
+        )
+        if best is None or excess < best[0]:
+            best = (excess, candidate)
+    if best is None:
+        raise ValueError(
+            "spatial subpulse design did not converge; increase the subpulse "
+            "duration or transition width"
+        )
+    envelope = best[1]
     coherent = float(np.sum(envelope))
     if not np.isfinite(coherent) or abs(coherent) <= np.finfo(float).eps:
         raise ValueError("spatial subpulse has no coherent integral")

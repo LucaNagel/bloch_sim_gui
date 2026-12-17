@@ -1,0 +1,26 @@
+{
+  "title": "1H RARE T2-weighted, mouse brain",
+  "description": "Turbo spin echo, echo train 8, effective TE 40 ms, TR 2.5 s, 128x128 over 20 mm, 0.5 mm slices x 5, preclinical gradients.",
+  "design": {
+    "schema_version": 1,
+    "sequence": "rare",
+    "nucleus": "H1",
+    "scanner": {},
+    "parameters": {
+      "fov_m": [
+        0.02,
+        0.02
+      ],
+      "matrix": [
+        128,
+        128
+      ],
+      "echo_train_length": 8,
+      "effective_echo_time_s": 0.04,
+      "repetition_time_s": 2.5,
+      "slice_thickness_m": 0.0005,
+      "n_slices": 5,
+      "sampling_bandwidth_hz": 50000
+    }
+  }
+}

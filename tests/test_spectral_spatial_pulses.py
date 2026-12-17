@@ -1141,3 +1141,84 @@ def test_radial_me_bssfp_spectral_spatial_tip_back_is_slab_refocused(tmp_path):
     final = result.magnetization[-1, :, 0]
     stored_fraction = final[:, 2] / np.linalg.norm(final, axis=-1)
     assert np.all(stored_fraction > 0.999)
+
+
+def _neighbour_ratio(samples):
+    magnitude = np.abs(np.asarray(samples))
+    padded = np.concatenate(([0.0], magnitude, [0.0]))
+    neighbour = np.maximum(padded[:-2], padded[2:])
+    nonzero = magnitude > 1e-9 * magnitude.max()
+    return float(np.max(magnitude[nonzero] / neighbour[nonzero]))
+
+
+@pytest.mark.parametrize("sample_count", [300, 700, 2000, 5001])
+def test_spatial_subpulse_has_no_end_spikes(sample_count):
+    # Plain remez put 15x (300), 35x (700) and 179x (2000) end taps here.
+    from blochsimulator.sequence.spectral_spatial import _design_spatial_subpulse
+
+    envelope = _design_spatial_subpulse(
+        sample_count,
+        time_bandwidth_product=3.0,
+        slice_thickness_m=4e-3,
+        transition_width_m=4e-3 / 3.0,
+        passband_ripple=0.01,
+        stopband_ripple=0.01,
+    )
+    assert len(envelope) == sample_count
+    assert _neighbour_ratio(envelope) < 1.5
+    assert np.abs(envelope).max() / np.abs(envelope).mean() < 4.0
+
+
+def test_mouse_c13_spsp_pulses_have_no_single_sample_b1_spikes():
+    # 13C mouse study at 7 T: 4 mm slice, 400 mT/m, 3000 T/m/s. The equiripple
+    # subpulse used to put a 35x one-sample spike at each gradient plateau
+    # edge, inflating the 90 deg bicarbonate peak B1 to ~118 uT.
+    from blochsimulator.sequence.spectral_spatial import (
+        design_metabolite_selective_pulse,
+    )
+
+    gamma = NUCLEUS_GAMMA_HZ_PER_T["C13"]
+    larmor_mhz = gamma * 7.0 / 1e6
+    ppm = {
+        "Pyruvate": 171.0,
+        "Alanine": 176.6,
+        "Hydrate": 179.4,
+        "Lactate": 183.3,
+        "Bicarbonate": 160.9,
+    }
+    peaks = [
+        {
+            "name": name,
+            "absolute_ppm": value,
+            "sequence_offset_hz": (value - 171.0) * larmor_mhz,
+            "carrier_offset_hz": (value - 171.0) * larmor_mhz,
+        }
+        for name, value in ppm.items()
+    ]
+    design = design_metabolite_selective_pulse(
+        "Bicarbonate",
+        peaks,
+        flip_angle_deg=90.0,
+        slice_thickness_m=4e-3,
+        subpulse_duration_s=0.7e-3,
+        max_gradient_t_per_m=0.4,
+        max_slew_t_per_m_s=3000.0,
+        rf_raster_s=1e-6,
+        gradient_raster_s=10e-6,
+    )
+    pulse = design.pulse
+    b1_ut = np.abs(pulse.rf_hz) / gamma * 1e6
+
+    assert _neighbour_ratio(pulse.rf_hz) < 3.0
+    assert pulse.peak_b1_t * 1e6 == pytest.approx(b1_ut.max())
+    assert pulse.peak_b1_t < 30e-6
+    assert design.peak_flip_angles_deg["Bicarbonate"] == pytest.approx(90.0, abs=0.5)
+    assert design.worst_leak_fraction <= 0.05
+    assert (
+        max(
+            flip
+            for name, flip in design.peak_flip_angles_deg.items()
+            if name != "Bicarbonate"
+        )
+        < 2.0
+    )

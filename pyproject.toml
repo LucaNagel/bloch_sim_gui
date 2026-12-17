@@ -8,6 +8,7 @@ packages = [
     "blochsimulator.ui",
     "blochsimulator.sequence",
     "blochsimulator.rfpulses",
+    "blochsimulator.agent_api",
 ]
 package-dir = {"" = "src"}
 
@@ -18,6 +19,8 @@ blochsimulator = [
     "rfpulses/*.json",
     "rfpulses/*.exc",
     "rfpulses/bruker/*.exc",
+    "agent_api/examples/*.json",
+    "agent_api/sequence_examples/*.json",
 ]
 
 [project]
@@ -63,6 +66,10 @@ export = [
     "pydicom>=2.4",
     "nibabel>=5.0",
 ]
+# MCP server for AI assistants: blochsim-mcp
+mcp = [
+    "mcp>=1.2",
+]
 docs = [
     "sphinx>=7.2",
     "pydata-sphinx-theme>=0.15",
@@ -78,6 +85,7 @@ Documentation = "https://blochsimulator.readthedocs.io/"
 
 [project.scripts]
 blochsimulator-gui = "blochsimulator.gui:main"
+blochsim-mcp = "blochsimulator.agent_api.server:main"
 
 [tool.cibuildwheel]
 skip = "*musllinux* cp*t-*"

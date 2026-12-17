@@ -1,0 +1,26 @@
+{
+  "title": "13C EPI time series",
+  "description": "Single-shot 2D EPI for hyperpolarized 13C: 16x16 over 32 mm, 10 mm slice, 10\u00b0 flip, one image per second for 20 s.",
+  "design": {
+    "schema_version": 1,
+    "sequence": "epi",
+    "nucleus": "C13",
+    "scanner": {},
+    "parameters": {
+      "fov_m": [
+        0.032,
+        0.032
+      ],
+      "matrix": [
+        16,
+        16
+      ],
+      "slice_thickness_m": 0.01,
+      "flip_angle_deg": 10,
+      "repetition_time_s": 1.0,
+      "repetitions": 20,
+      "echo_time_s": 0.02,
+      "sampling_bandwidth_hz": 50000
+    }
+  }
+}

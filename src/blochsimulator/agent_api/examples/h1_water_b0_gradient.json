@@ -1,0 +1,31 @@
+{
+  "title": "1H water box with a linear B0 gradient at 7 T",
+  "description": "A water box spanning most of a 50 mm FOV with a linear B0 inhomogeneity of 1 ppm along x, e.g. to study off-resonance and shimming effects.",
+  "design": {
+    "schema_version": 1,
+    "name": "Water box with B0 gradient",
+    "shape": [32, 32, 4],
+    "fov_m": [0.05, 0.05, 0.01],
+    "field_strength_t": 7.0,
+    "nucleus": "H1",
+    "spectral_reference_ppm": 4.7,
+    "spectral_bandwidth_ppm": 5.0,
+    "spectral_points": 512,
+    "supersampling_enabled": false,
+    "b0_inhomogeneity_mode": "linear_x",
+    "b0_inhomogeneity_ppm": 1.0,
+    "b0_inhomogeneity_center": [0.5, 0.5, 0.5],
+    "shapes": [
+      {
+        "name": "Water",
+        "kind": "box",
+        "center": [0.5, 0.5, 0.5],
+        "size": [0.8, 0.8, 1.0],
+        "t1_s": 1.9,
+        "peaks": [
+          {"name": "Water", "amplitude": 1.0, "frequency_ppm": 0.0, "t2_star_s": 0.03, "t1_s": 1.9}
+        ]
+      }
+    ]
+  }
+}

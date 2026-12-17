@@ -1,0 +1,40 @@
+{
+  "title": "13C spectral-spatial EPI, mouse, 7 T",
+  "description": "Dynamic metabolite-selective EPI for hyperpolarized [1-13C]pyruvate in a mouse at 7 T: pyruvate 5°, lactate 15° and alanine 15°, each with its own SPSP pulse and RF/receiver frequency, one cycle every 3 s for 20 frames; 16x16 over 32 mm, 10 mm slice. Bicarbonate is listed only to be suppressed; it is not modelled in the mouse phantom.",
+  "design": {
+    "schema_version": 1,
+    "sequence": "spsp_epi",
+    "nucleus": "C13",
+    "scanner": {},
+    "parameters": {
+      "field_strength_t": 7.0,
+      "reference_ppm": 171.076,
+      "metabolites": [
+        {"name": "Pyruvate", "ppm": 171.076, "flip_angle_deg": 5},
+        {"name": "Lactate", "ppm": 183.35, "flip_angle_deg": 15},
+        {"name": "Alanine", "ppm": 176.5, "flip_angle_deg": 15},
+        {"name": "Bicarbonate", "ppm": 160.9, "excite": false}
+      ],
+      "cycle": {
+        "order": ["Pyruvate", "Lactate", "Alanine"],
+        "frames": 20,
+        "frame_time_s": 3.0,
+        "center_frequency": "per_metabolite"
+      },
+      "pulse": {
+        "passband_half_width_hz": 20,
+        "suppression_half_width_hz": 20,
+        "leak_tolerance": 0.05,
+        "max_duration_s": 0.03,
+        "max_b1_ut": null
+      },
+      "fov_m": [0.032, 0.032],
+      "matrix": [16, 16],
+      "slice_thickness_m": 0.01,
+      "n_slices": 1,
+      "echo_time_s": null,
+      "sampling_bandwidth_hz": 50000,
+      "readout_strategy": "bipolar"
+    }
+  }
+}
