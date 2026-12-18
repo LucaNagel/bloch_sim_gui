@@ -15,7 +15,19 @@ import typing
 from typing import Any, Dict, Optional, Tuple, Union
 
 from ..dynamic_phantom import KineticRegionDefinition, TimeCurve
-from ..phantom_design import PhantomDesign, ShapeDefinition, SpectralPeakDefinition
+from ..motion import BOUNDARY_MODE_TO_CODE
+from ..phantom_design import (
+    DCE_CONTRAST_AGENTS,
+    DCE_MODES,
+    DIFFUSION_MODES,
+    FLOW_MODES,
+    PhantomDesign,
+    ShapeDceDefinition,
+    ShapeDefinition,
+    ShapeDiffusionDefinition,
+    ShapeFlowDefinition,
+    SpectralPeakDefinition,
+)
 from ..units import NUCLEUS_GAMMA_HZ_PER_T
 
 # Raised when the meaning of the format changes.  Files without the field are
@@ -180,6 +192,93 @@ FIELD_DOCS: Dict[type, Dict[str, Dict[str, Any]]] = {
                 "left out of the simulation."
             ),
         },
+        "barrier_transmission_prob": {
+            "description": (
+                "Probability in [0, 1] for a diffusing spin to cross between "
+                "restricted shape compartments (0 = impermeable wall)."
+            ),
+            "minimum": 0,
+            "maximum": 1,
+        },
+        "barrier_permeability_m_s": {
+            "description": (
+                "Optional physical membrane permeability (m/s) for restricted "
+                "compartments; mutually exclusive with barrier_transmission_prob > 0."
+            ),
+            "minimum": 0,
+        },
+        "flow_boundary_mode": {
+            "description": "Domain boundary handling for flowing spins.",
+            "enum": list(BOUNDARY_MODE_TO_CODE),
+        },
+        "flow_pulsatility_curve": {
+            "description": "Optional dimensionless time multiplier scaling flow velocities.",
+        },
+        "flow_fluid_t1_s": {
+            "description": "Default T1 (s) of the flowing fluid/blood fraction in hybrid voxels.",
+            "exclusiveMinimum": 0,
+        },
+        "flow_fluid_t2_s": {
+            "description": "Default T2 (s) of the flowing fluid/blood fraction in hybrid voxels.",
+            "exclusiveMinimum": 0,
+        },
+        "flow_fluid_df_hz": {
+            "description": "Off-resonance frequency offset (Hz) of the flowing fluid fraction.",
+        },
+        "breathing_enabled": {
+            "description": "Enable periodic respiratory displacement across the phantom.",
+        },
+        "breathing_rate_hz": {
+            "description": "Respiratory oscillation frequency in Hz.",
+            "minimum": 0,
+        },
+        "breathing_amplitude_m": {
+            "description": "Peak respiratory displacement (ax, ay, az) in metres.",
+        },
+        "breathing_phase_rad": {
+            "description": "Initial respiratory phase in radians at t = 0.",
+        },
+        "dce_enabled": {
+            "description": (
+                "Enable 1H-DCE contrast-agent relaxation kinetics (non-mouse "
+                "AIF / Extended Tofts). Mutually exclusive with dynamic_enabled."
+            ),
+        },
+        "dce_agent": {
+            "description": "Contrast agent preset determining r1 and r2 relaxivities.",
+            "enum": list(DCE_CONTRAST_AGENTS),
+        },
+        "dce_r1_mm_s_inv": {
+            "description": "Longitudinal relaxivity r1 in 1/(mM*s) when dce_agent is 'custom'.",
+            "minimum": 0,
+        },
+        "dce_r2_mm_s_inv": {
+            "description": "Transverse relaxivity r2 in 1/(mM*s) when dce_agent is 'custom'.",
+            "minimum": 0,
+        },
+        "dce_aif_curve": {
+            "description": "Optional explicit arterial plasma concentration curve Cp(t) in mM.",
+        },
+        "dce_bolus_arrival_s": {
+            "description": "Bolus arrival time (s) for the analytical DCE AIF.",
+            "minimum": 0,
+        },
+        "dce_bolus_duration_s": {
+            "description": "First-pass bolus duration (s) for the analytical DCE AIF.",
+            "exclusiveMinimum": 0,
+        },
+        "dce_peak_conc_mm": {
+            "description": "Peak arterial plasma concentration (mM) for the analytical DCE AIF.",
+            "minimum": 0,
+        },
+        "dce_duration_s": {
+            "description": "Time horizon (s) over which DCE relaxation rates are tabulated.",
+            "exclusiveMinimum": 0,
+        },
+        "dce_step_s": {
+            "description": "Epoch step (s) for piecewise-constant DCE relaxation lookup.",
+            "exclusiveMinimum": 0,
+        },
     },
     ShapeDefinition: {
         "name": {"description": "Unique name of the shape."},
@@ -230,6 +329,126 @@ FIELD_DOCS: Dict[type, Dict[str, Dict[str, Any]]] = {
                 "default_kpl_s_inv."
             ),
             "minimum": 0,
+        },
+        "replace_underlying": {
+            "description": (
+                "When true, this shape carves out earlier shapes where they "
+                "overlap (physical vials, vessels, or tissue inserts)."
+            ),
+        },
+        "sector_angle_deg": {
+            "description": (
+                "Optional angular sector [start_deg, end_deg] for cylinders "
+                "(e.g. [0, 90] for a quadrant perfusion chamber)."
+            ),
+        },
+        "diffusion": {
+            "description": (
+                "Optional Brownian diffusion, DTI tensor, IVIM, and barrier "
+                "specification for this shape."
+            ),
+        },
+        "flow": {
+            "description": (
+                "Optional velocity field and hybrid tissue/fluid fraction "
+                "specification for this shape (ASL, TOF, flow)."
+            ),
+        },
+        "dce": {
+            "description": (
+                "Optional 1H-DCE contrast-agent perfusion compartment "
+                "specification (AIF, Extended Tofts, or custom curves)."
+            ),
+        },
+    },
+    ShapeDiffusionDefinition: {
+        "mode": {
+            "description": "Diffusion model for this shape.",
+            "enum": list(DIFFUSION_MODES),
+        },
+        "adc_mm2_s": {
+            "description": "Isotropic apparent diffusion coefficient D in mm²/s (e.g. 2.0e-3).",
+            "minimum": 0,
+        },
+        "eigenvalues_mm2_s": {
+            "description": "DTI eigenvalues [lambda1, lambda2, lambda3] in mm²/s.",
+            "items": {"minimum": 0},
+        },
+        "principal_axis": {
+            "description": "Principal fibre direction [ex, ey, ez] for anisotropic DTI.",
+        },
+        "axis_follows_shape_rotation": {
+            "description": "Rotate principal_axis by the shape's rotation_deg when true.",
+        },
+        "ivim_fraction": {
+            "description": "IVIM microvascular perfusion fraction f in [0, 1].",
+            "minimum": 0,
+            "maximum": 1,
+        },
+        "ivim_pseudo_adc_mm2_s": {
+            "description": "IVIM pseudo-diffusivity D* in mm²/s (e.g. 15e-3).",
+            "minimum": 0,
+        },
+        "restricted_compartment": {
+            "description": "Assign a distinct compartment barrier ID to restrict diffusion at shape walls.",
+        },
+    },
+    ShapeFlowDefinition: {
+        "mode": {
+            "description": "Flow profile inside this shape.",
+            "enum": list(FLOW_MODES),
+        },
+        "velocity_m_s": {
+            "description": "Uniform velocity vector [vx, vy, vz] in m/s (plug_global mode).",
+        },
+        "axial_speed_m_s": {
+            "description": "Signed speed (m/s) along local Z axis (or peak v_max for Poiseuille).",
+        },
+        "fluid_fraction": {
+            "description": (
+                "Flowing fluid/blood volume fraction in [0, 1]; values < 1 "
+                "create hybrid stationary-tissue + flowing-fluid voxels."
+            ),
+            "minimum": 0,
+            "maximum": 1,
+        },
+        "fluid_t1_s": {
+            "description": "Optional fluid T1 override (s) for this shape.",
+            "exclusiveMinimum": 0,
+        },
+        "fluid_t2_s": {
+            "description": "Optional fluid T2 override (s) for this shape.",
+            "exclusiveMinimum": 0,
+        },
+    },
+    ShapeDceDefinition: {
+        "mode": {
+            "description": "1H-DCE compartment model for this shape.",
+            "enum": list(DCE_MODES),
+        },
+        "ktrans_min_inv": {
+            "description": "Extended Tofts transfer constant Ktrans in 1/min.",
+            "minimum": 0,
+        },
+        "ve": {
+            "description": "Extravascular-extracellular volume fraction in [0, 1].",
+            "minimum": 0,
+            "maximum": 1,
+        },
+        "vp": {
+            "description": "Plasma volume fraction in [0, 1].",
+            "minimum": 0,
+            "maximum": 1,
+        },
+        "arrival_delay_s": {
+            "description": "Arterial arrival delay (s) relative to the global AIF.",
+            "minimum": 0,
+        },
+        "custom_delta_r1_curve": {
+            "description": "Optional explicit delta-R1(t) curve (1/s) when mode is 'custom_curve'.",
+        },
+        "custom_delta_r2_curve": {
+            "description": "Optional explicit delta-R2(t) curve (1/s) when mode is 'custom_curve'.",
         },
     },
     SpectralPeakDefinition: {
@@ -306,8 +525,11 @@ FIELD_DOCS: Dict[type, Dict[str, Dict[str, Any]]] = {
 }
 
 CLASS_DOCS = {
-    PhantomDesign: "Shape-based spectral phantom as saved by the phantom designer.",
+    PhantomDesign: "Shape-based spectral, diffusion and perfusion phantom design.",
     ShapeDefinition: "One rotatable compartment (ellipsoid, box or cylinder).",
+    ShapeDiffusionDefinition: "Per-shape Brownian diffusion, DTI tensor, IVIM and barrier settings.",
+    ShapeFlowDefinition: "Per-shape velocity field and hybrid tissue/fluid perfusion settings.",
+    ShapeDceDefinition: "Per-shape 1H-DCE contrast-agent perfusion compartment settings.",
     SpectralPeakDefinition: "One Lorentzian resonance inside a shape.",
     KineticRegionDefinition: "Box or ellipsoid that sets kPL (dynamic designs).",
     TimeCurve: "Scalar time course sampled at times_s.",

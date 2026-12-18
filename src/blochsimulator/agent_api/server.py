@@ -233,6 +233,10 @@ Choosing a sequence:
   `me_bssfp`, `radial_me_bssfp`, `epi`
 - T1 mapping: `inversion_recovery` (EPI readout default; with `readout`
   "gre" or "turboflash" the FLASH parameters apply)
+- diffusion (ADC / DTI / IVIM): `diffusion_epi` (Stejskal-Tanner SE-EPI;
+  pair with per-shape `diffusion` in `PhantomDesign` and `spin_sampling`)
+- arterial spin labelling perfusion: `fair_asl` (FAIR pulsed ASL + EPI;
+  pair with 3D per-shape `flow` / `fluid_fraction` in `PhantomDesign`)
 - slice profile of one pulse: `slice_selection`
 
 Spectral bandwidth must cover every peak: Δppm × γ/2π × B0 (13C at 7 T:
@@ -522,6 +526,10 @@ def simulate_study(
     simulation_timestep_s: float = 2e-5,
     wait_s: float = 50.0,
     overwrite: bool = False,
+    spin_sampling: Optional[List[int]] = None,
+    motion_timestep_s: Optional[float] = None,
+    motion_seed: Optional[int] = None,
+    sequence_kernel: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Check, then start a simulation job and wait up to ``wait_s``."""
     from . import simulation
@@ -561,6 +569,10 @@ def simulate_study(
         snr=snr,
         noise_seed=noise_seed,
         estimate_s=estimate,
+        spin_sampling=spin_sampling,
+        motion_timestep_s=motion_timestep_s,
+        motion_seed=motion_seed,
+        sequence_kernel=sequence_kernel,
     )
     status = simulation.wait_for(job, max(0.0, min(float(wait_s), 240.0)))
     status["started"] = True
@@ -1427,6 +1439,10 @@ def build_server():
         simulation_timestep_s: float = 2e-5,
         wait_s: float = 50.0,
         overwrite: bool = False,
+        spin_sampling: Optional[List[int]] = None,
+        motion_timestep_s: Optional[float] = None,
+        motion_seed: Optional[int] = None,
+        sequence_kernel: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Run the Bloch simulation of a sequence on a phantom, as the GUI
         does, and save the result as filename (bare name ending in .nc) in
@@ -1437,7 +1453,10 @@ def build_server():
         per repetition and metabolite). snr adds receiver noise: the
         single-scan SNR of the whole object's ideal 90 degree FID (GUI
         relative mode), so one image voxel sees far less; spoiler_mode
-        "ideal" or "physical"."""
+        "ideal" or "physical". For moving-spin phantoms (diffusion / ASL),
+        pass spin_sampling [nx, ny, nz] (e.g. [8, 8, 1] for DWI, [3, 3, 8]
+        for 3D ASL), optional motion_timestep_s / motion_seed, and
+        sequence_kernel="metal" for Apple Silicon GPU acceleration."""
         return simulate_study(
             filename,
             phantom,
@@ -1450,6 +1469,10 @@ def build_server():
             simulation_timestep_s,
             wait_s,
             overwrite,
+            spin_sampling=spin_sampling,
+            motion_timestep_s=motion_timestep_s,
+            motion_seed=motion_seed,
+            sequence_kernel=sequence_kernel,
         )
 
     @tool()

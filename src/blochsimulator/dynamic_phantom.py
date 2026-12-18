@@ -1768,7 +1768,9 @@ class DynamicSpectralPhantom:
                 }
             ),
         )
-        return phantom.restore_missing_designed_pools()
+        phantom = phantom.restore_missing_designed_pools()
+        phantom._restore_motion_from_design()
+        return phantom
 
     def save(self, filename) -> Path:
         path = Path(filename)
@@ -1964,7 +1966,28 @@ class DynamicSpectralPhantom:
                 if f"chemical_shift_{index}" in arrays
             },
         )
-        return phantom.restore_missing_designed_pools()
+        phantom = phantom.restore_missing_designed_pools()
+        phantom._restore_motion_from_design()
+        return phantom
+
+    def _restore_motion_from_design(self) -> None:
+        if self.motion is not None or not isinstance(self.metadata, dict):
+            return
+        design_dict = self.metadata.get("phantom_design")
+        if not isinstance(design_dict, dict):
+            return
+        try:
+            from .phantom_design import PhantomDesign
+
+            design = PhantomDesign.from_dict(
+                design_dict,
+                legacy_field_strength_t=self.field_strength,
+                legacy_nucleus=self.nucleus,
+            )
+            if design.has_motion:
+                self.motion = design.rasterize_motion()
+        except Exception:
+            pass
 
 
 def _decay_convolution(rate, duration):

@@ -791,6 +791,10 @@ def _check_built(study: Study, simulation_timestep_s=DEFAULT_TIMESTEP_S):
             "active_voxels": int(getattr(study.phantom, "n_active", 0)),
             "dynamic": study.dynamic,
             "hyperpolarized": _hyperpolarized(study),
+            "motion_active": bool(getattr(study.phantom, "motion", None) is not None),
+            "dce_enabled": bool(
+                getattr(study.phantom, "contrast_relaxation", None) is not None
+            ),
         },
         "sequence": {
             **study.sequence_source,
@@ -850,6 +854,59 @@ def _check_built(study: Study, simulation_timestep_s=DEFAULT_TIMESTEP_S):
     warnings.extend(more_warnings)
     if timing:
         report["bolus_timing"] = timing
+
+    # Diffusion SE-EPI and FAIR ASL study checks.
+    lowered_defs = {str(k).lower(): v for k, v in dict(study.definitions or {}).items()}
+    from ..motion import coerce_motion
+
+    phantom_motion = coerce_motion(getattr(study.phantom, "motion", None))
+    if "diffusionbvalues" in lowered_defs or study.sequence_key == "diffusion_epi":
+        if phantom_motion is None or phantom_motion.diffusion is None:
+            warnings.append(
+                _finding(
+                    "phantom",
+                    "diffusion sequence on a phantom without DiffusionMotion: "
+                    "diffusion attenuation will be zero (measured ADC ≈ 0)",
+                    "set per-shape diffusion (mode 'isotropic' or 'anisotropic') "
+                    "or start from the h1_diffusion_dti_vials example",
+                )
+            )
+        tr_s = lowered_defs.get("repetitiontime")
+        if tr_s is not None and float(tr_s) < 1.0:
+            warnings.append(
+                _finding(
+                    "sequence.parameters.repetition_time_s",
+                    f"TR {float(tr_s) * 1e3:.0f} ms is short for DWI: residual "
+                    "magnetization across b-values biases ADC",
+                    "increase repetition_time_s to >= 2.0 s",
+                )
+            )
+    if "aslimagetypes" in lowered_defs or study.sequence_key == "fair_asl":
+        has_vel = (
+            phantom_motion is not None
+            and phantom_motion.velocity is not None
+            and phantom_motion.velocity.has_nonzero_motion
+        )
+        if not has_vel:
+            warnings.append(
+                _finding(
+                    "phantom",
+                    "FAIR ASL sequence on a phantom without VelocityFieldMotion: "
+                    "control − label difference will be ~0",
+                    "configure per-shape flow / fluid_fraction or start from the "
+                    "h1_perfusion_asl_chamber example",
+                )
+            )
+        ph_shape = tuple(getattr(study.phantom, "shape", ()))
+        if len(ph_shape) < 3 or ph_shape[2] <= 1:
+            warnings.append(
+                _finding(
+                    "phantom.shape",
+                    "FAIR ASL requires a 3D phantom along the slice axis so "
+                    "labelled fluid can flow into the imaging slice",
+                    "use shape[2] >= 16 spanning the inversion slab",
+                )
+            )
     try:
         from ..sequence.rf_aliasing import analyze_rf_aliasing
 
@@ -983,6 +1040,26 @@ def simulate_built(
         ),
         "spoiler_mode": options.get("spoiler_mode", "ideal"),
     }
+    spin_sampling_opt = options.get("spin_sampling")
+    if spin_sampling_opt is not None:
+        from ..sequence.spin_sampling import SpinSampling
+
+        kwargs["spin_sampling"] = SpinSampling(
+            tuple(int(v) for v in spin_sampling_opt), method="stratified"
+        )
+    if (
+        options.get("motion_timestep_s") is not None
+        or options.get("motion_seed") is not None
+    ):
+        from ..motion import MovingSpinConfig
+
+        kwargs["motion_config"] = MovingSpinConfig(
+            motion_timestep_s=float(options.get("motion_timestep_s") or 1e-3),
+            seed=int(options.get("motion_seed", 42)),
+            return_particle_snapshots=False,
+        )
+    if options.get("sequence_kernel") is not None:
+        kwargs["sequence_kernel"] = str(options["sequence_kernel"])
     if study.spectral:
         kwargs.update(
             field_strength_t=study.field_strength_t,
@@ -1086,13 +1163,40 @@ def launch_job(
     return job
 
 
-def check_simulation_options(spoiler_mode, simulation_timestep_s, snr) -> None:
+def check_simulation_options(
+    spoiler_mode,
+    simulation_timestep_s,
+    snr,
+    *,
+    spin_sampling=None,
+    motion_timestep_s=None,
+    sequence_kernel=None,
+) -> None:
     if spoiler_mode not in {"ideal", "physical"}:
         raise ValueError("spoiler_mode must be 'ideal' or 'physical'")
     if not (simulation_timestep_s > 0 and simulation_timestep_s <= 1e-3):
         raise ValueError("simulation_timestep_s must be in (0, 1 ms]")
     if snr is not None and not snr > 0:
         raise ValueError("snr must be positive")
+    if spin_sampling is not None:
+        if len(spin_sampling) != 3 or any(
+            int(v) < 1 or int(v) > 64 for v in spin_sampling
+        ):
+            raise ValueError(
+                "spin_sampling must be three integers [nx, ny, nz] in 1..64"
+            )
+    if motion_timestep_s is not None and not (0 < float(motion_timestep_s) <= 0.1):
+        raise ValueError("motion_timestep_s must be in (0, 0.1 s]")
+    if sequence_kernel is not None and str(sequence_kernel) not in {
+        "production",
+        "metal",
+        "cpu_fast",
+        "numpy",
+        "reference",
+    }:
+        raise ValueError(
+            "sequence_kernel must be one of production, metal, cpu_fast, numpy, reference"
+        )
 
 
 def start_simulation(
@@ -1104,15 +1208,34 @@ def start_simulation(
     snr: Optional[float] = None,
     noise_seed: int = 0,
     estimate_s: Optional[float] = None,
+    spin_sampling=None,
+    motion_timestep_s: Optional[float] = None,
+    motion_seed: Optional[int] = None,
+    sequence_kernel: Optional[str] = None,
 ) -> SimulationJob:
     """Run ``study`` in a background thread; returns the job at once."""
-    check_simulation_options(spoiler_mode, simulation_timestep_s, snr)
+    check_simulation_options(
+        spoiler_mode,
+        simulation_timestep_s,
+        snr,
+        spin_sampling=spin_sampling,
+        motion_timestep_s=motion_timestep_s,
+        sequence_kernel=sequence_kernel,
+    )
     options = {
         "simulation_timestep_s": float(simulation_timestep_s),
         "spoiler_mode": spoiler_mode,
         "snr": snr,
         "noise_seed": int(noise_seed),
     }
+    if spin_sampling is not None:
+        options["spin_sampling"] = [int(v) for v in spin_sampling]
+    if motion_timestep_s is not None:
+        options["motion_timestep_s"] = float(motion_timestep_s)
+    if motion_seed is not None:
+        options["motion_seed"] = int(motion_seed)
+    if sequence_kernel is not None:
+        options["sequence_kernel"] = str(sequence_kernel)
 
     def work(job: SimulationJob) -> Dict[str, Any]:
         def progress(done, total):

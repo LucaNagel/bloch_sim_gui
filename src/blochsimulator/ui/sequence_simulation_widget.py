@@ -1684,8 +1684,9 @@ class SequenceSimulationThread(QThread):
                 kwargs["motion"] = self.motion
             if self.motion_config is not None:
                 kwargs["motion_config"] = self.motion_config
-            if self.sequence_kernel is not None and simulate is (
-                self.simulator.simulate_sequence
+            if self.sequence_kernel is not None and simulate in (
+                self.simulator.simulate_sequence,
+                self.simulator.simulate_spectral_sequence,
             ):
                 kwargs["sequence_kernel"] = self.sequence_kernel
             main_started = time.perf_counter()
@@ -4813,9 +4814,9 @@ class SequenceSimulationWidget(QWidget):
             "Stejskal–Tanner spin-echo EPI: two diffusion gradients around a "
             "slice-selective 180° pulse, single-shot EPI readout. One image "
             "(repetition) is acquired per b-value and direction, b = 0 first. "
-            "Diffusion needs moving spins: choose the DTI phantom under "
-            "Spin motion. After the run the Diffusion / ASL tab shows the ADC, "
-            "mean diffusivity and FA maps."
+            "Create or edit a Diffusion Phantom (ADC / DTI) in the Phantom tab "
+            "(or add diffusion to any shape in the Phantom Designer). After "
+            "the run the Diffusion / ASL tab shows ADC, MD, FA, DEC-FA and IVIM."
         )
         dwi_hint.setWordWrap(True)
         self.dwi_read_matrix = QSpinBox()
@@ -4946,7 +4947,8 @@ class SequenceSimulationWidget(QWidget):
             "around the imaging slice (control) or non-selective (label). "
             "After TI a gradient-echo EPI images the slice; control − label "
             "leaves the inflowing labelled blood. Images: control/label "
-            "pairs, then M0. Choose the perfusion phantom under Spin motion; "
+            "pairs, then M0. Create or edit a Perfusion Phantom (ASL / DCE) "
+            "in the Phantom tab (or add flow in the Phantom Designer); "
             "the Diffusion / ASL tab shows ΔM/M0 and the perfusion map."
         )
         asl_hint.setWordWrap(True)
@@ -17059,20 +17061,7 @@ class SequenceSimulationWidget(QWidget):
 
     def _build_phantom(self):
         source_index = self.object_source.currentIndex()
-        preset = (
-            self.motion_controls.preset_motion_phantom()
-            if hasattr(self, "motion_controls") and source_index != 2
-            else None
-        )
-        self._run_motion_phantom = preset
-        if preset is not None:
-            # DTI and perfusion motion presets bring their own phantom.
-            self.phantom = preset.phantom
-            self.phantom.metadata["field_strength_t"] = self.field_strength_t.value()
-            self.phantom.metadata["field_strength"] = self.field_strength_t.value()
-            self.phantom.metadata["nucleus"] = self.nucleus.currentText()
-            self.phantom.metadata["motion_phantom"] = preset.description
-            return
+        self._run_motion_phantom = None
         if source_index == 0:
             designed = self._parameter_loop_phantom
             if designed is None:
@@ -18886,7 +18875,9 @@ class SequenceSimulationWidget(QWidget):
             receiver_noise=receiver_noise,
             motion=motion,
             motion_config=motion_config,
-            sequence_kernel=self.motion_controls.preset_sequence_kernel(),
+            sequence_kernel=self.motion_controls.effective_sequence_kernel(
+                self.phantom
+            ),
         )
         self.worker.progress.connect(self._progress)
         self.worker.stage.connect(self._status_update)
@@ -18975,9 +18966,9 @@ class SequenceSimulationWidget(QWidget):
         )
 
     def _run_spin_sampling(self):
-        """Spin sampling of the next run; phantom motion presets set their own."""
+        """Spin sampling of the next run; moving-spin controls override when active."""
         counts = (
-            self.motion_controls.preset_spin_counts()
+            self.motion_controls.effective_spin_counts(self.phantom)
             if hasattr(self, "motion_controls")
             else None
         )
@@ -19903,8 +19894,19 @@ class SequenceSimulationWidget(QWidget):
             self._mark_result_tab_ready(self.diffusion_perfusion_tab_index, False)
             return
         try:
+            motion_ph = getattr(self, "_run_motion_phantom", None)
+            ph = getattr(self, "phantom", None)
+            self.diffusion_perfusion_view.set_run_context(
+                result, definitions, motion_ph, ph
+            )
             analysis = analyze_diffusion_perfusion(
-                result, definitions, getattr(self, "_run_motion_phantom", None)
+                result,
+                definitions,
+                motion_ph,
+                phantom=ph,
+                blood_t1_s=self.diffusion_perfusion_view.asl_blood_t1_ms.value() * 1e-3,
+                partition_coefficient=self.diffusion_perfusion_view.asl_lambda_spin.value(),
+                inversion_efficiency=self.diffusion_perfusion_view.asl_alpha_spin.value(),
             )
         except Exception as exc:
             self.diffusion_perfusion_view.clear(f"Analysis unavailable: {exc}")

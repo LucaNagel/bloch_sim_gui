@@ -324,3 +324,85 @@ def test_mouse_config_roundtrip_and_active_breathing_metadata():
     )
     assert res.metadata["breathing_model"] == "active_bloch"
     assert np.all(np.isfinite(res.signal))
+
+
+@pytest.mark.skipif(not HAS_METAL, reason="Apple Metal GPU unavailable")
+def test_13c_pyruvate_ss_3d_bssfp_sliced_metal_parity_and_chunking(tmp_path):
+    """13C pyruvate mouse + 3D SS-bSSFP slices Metal command buffers cleanly and matches CPU."""
+    from blochsimulator.sequence import (
+        SequenceCompiler,
+        load_pulseq,
+        make_pulseq_spectral_selective_bssfp,
+    )
+    from blochsimulator.sequence.bytecode import compile_bytecode
+    from blochsimulator.sequence.moving_runner import _compute_moving_chunk_size
+
+    cfg = _small_mouse_config(
+        injection_duration_s=0.6,
+        circulation_delay_s=0.4,
+        left_cortex_kpl_s_inv=0.20,
+        right_cortex_kpl_s_inv=0.20,
+        liver_kpa_s_inv=0.15,
+        breathing_enabled=True,
+        breathing_amplitude_mm=1.0,
+        lagrangian_num_particles=10_000,
+        lagrangian_motion_timestep_s=1e-3,
+    )
+    phantom = cfg.build()
+
+    # Compact 3D SS-bSSFP with an acquisition interval gap so both multi-op
+    # command-buffer slicing and long-OP_FREE substep slicing are exercised.
+    pulseq_obj = make_pulseq_spectral_selective_bssfp(
+        matrix=(16, 4, 4),
+        fov_m=(0.056, 0.028, 0.021),
+        repetitions=2,
+        acquisition_interval_s=0.8,
+        nucleus="C13",
+        field_strength_t=7.0,
+    )
+    seq_path = tmp_path / "ss_3d_bssfp_13c.seq"
+    pulseq_obj.write(str(seq_path), v141_compat=True)
+    prog = load_pulseq(seq_path)
+
+    # Verify interactive chunk sizing accounts for fine motion substeps + 3 pools
+    comp_seq = SequenceCompiler().compile(prog, simulation_timestep_s=25e-6)
+    bc = compile_bytecode(comp_seq, ideal_crush=True, motion_active=True)
+    chunk_sz = _compute_moving_chunk_size(
+        200_000,
+        bytecode=bc,
+        effective_npools=3,
+        actual_backend="metal",
+        interactive=True,
+        motion_active=True,
+        motion_timestep_s=1e-4,
+        track_conc=True,
+    )
+    assert 2_048 <= chunk_sz < 16_384
+
+    progress_steps = []
+    res_gpu = simulate_dynamic_sequence(
+        prog,
+        phantom,
+        sequence_kernel="metal",
+        checkpoints_s=(0.5,),
+        progress_callback=lambda done, total: progress_steps.append((done, total)),
+    )
+    res_cpu = simulate_dynamic_sequence(
+        prog,
+        phantom,
+        sequence_kernel="production",
+        checkpoints_s=(0.5,),
+    )
+
+    assert len(progress_steps) >= 2
+    assert np.linalg.norm(res_cpu.signal) > 0.0
+    # 3D phase-encoded outer k-space lines cancel ~1000x vs Mz, magnifying
+    # FP32 transverse bucket summation rounding (~1e-6 of M0) to ~4e-3 of ||S||.
+    nrmse = np.linalg.norm(res_gpu.signal - res_cpu.signal) / np.linalg.norm(
+        res_cpu.signal
+    )
+    assert nrmse < 6e-3, f"3D SS-bSSFP sliced Metal vs CPU NRMSE={nrmse:.3e}"
+    ckpt_nrmse = np.linalg.norm(
+        res_gpu.checkpoint_magnetization - res_cpu.checkpoint_magnetization
+    ) / max(1e-30, np.linalg.norm(res_cpu.checkpoint_magnetization))
+    assert ckpt_nrmse < 5e-4, f"Checkpoint NRMSE={ckpt_nrmse:.3e}"

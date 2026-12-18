@@ -2147,12 +2147,15 @@ class BlochSimulator:
             else float(sequence_reference_ppm)
         )
         requested_timestep_s = simulation_timestep_s
+        effective_motion = (
+            motion if motion is not None else getattr(phantom, "motion", None)
+        )
         effective_timestep_s, rf_aliasing_report = resolve_rf_timestep(
             program,
             phantom,
             simulation_timestep_s,
             policy=rf_aliasing,
-            motion=motion,
+            motion=effective_motion,
             field_strength_t=effective_field,
             nucleus=effective_nucleus,
             sequence_reference_ppm=effective_reference_ppm,
@@ -2172,10 +2175,10 @@ class BlochSimulator:
             self.sequence_kernel if sequence_kernel is None else sequence_kernel,
         )
         motion_active = False
-        if motion is not None:
+        if effective_motion is not None:
             from .motion import coerce_motion
 
-            coerced = coerce_motion(motion)
+            coerced = coerce_motion(effective_motion)
             motion_active = bool(coerced is not None and coerced.is_active)
         if not motion_active and _use_static_spin_major(
             selected_kernel, _static_spin_major
@@ -2263,7 +2266,7 @@ class BlochSimulator:
                 spin_sampling=spin_sampling,
                 spoiler_mode=spoiler_mode,
                 checkpoint_dtype=checkpoint_dtype,
-                motion=motion,
+                motion=effective_motion,
                 motion_config=motion_config,
                 rf_aliasing="ignore",
                 _static_spin_major_output=(

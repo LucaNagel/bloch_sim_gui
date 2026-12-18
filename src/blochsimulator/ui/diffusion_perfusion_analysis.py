@@ -1,20 +1,24 @@
-"""Diffusion (ADC/DTI) and FAIR ASL analysis of a finished sequence run.
+"""Diffusion (ADC/DTI/IVIM) and FAIR ASL analysis of a finished sequence run.
 
-The computation lives in :func:`analyze_diffusion_perfusion` so tests can
-check it without a GUI; :class:`DiffusionPerfusionAnalysisView` shows the
-maps and a region table next to the values the motion phantom was built with.
+The computation lives in :func:`analyze_diffusion_perfusion` so tests and the
+agent API can call it without a GUI; :class:`DiffusionPerfusionAnalysisView`
+shows scalar/RGB parameter maps, configurable ASL quantification constants, and
+a region table comparing measured values against ground-truth phantom regions
+(from either :class:`~blochsimulator.motion_phantoms.MotionPhantom` or any
+:class:`~blochsimulator.phantom_design.PhantomDesign`).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Mapping, Optional
+from typing import Mapping, Optional, Tuple
 
 import numpy as np
 import pyqtgraph as pg
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
     QComboBox,
+    QDoubleSpinBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -46,12 +50,13 @@ SHORT_DWI_TR_S = 1.0
 
 @dataclass(frozen=True)
 class AnalysisMap:
-    """One parameter map on the image grid ``[y, x]`` in display units."""
+    """One parameter map on the image grid ``[y, x]`` (or ``[y, x, 3]`` for RGB)."""
 
     name: str
     values: np.ndarray
     unit: str
     levels: Optional[tuple] = None
+    is_rgb: bool = False
 
 
 @dataclass
@@ -84,17 +89,135 @@ def _reconstructed_images(result) -> np.ndarray:
     return np.array([frames.reconstruct(result, k) for k in range(frames.num_frames)])
 
 
-def _region_masks_on_image(result, motion_phantom, definitions, image_shape):
+def fit_ivim(
+    images: np.ndarray,
+    b_values_s_per_mm2: np.ndarray,
+    *,
+    mask: Optional[np.ndarray] = None,
+    high_b_threshold: float = 200.0,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Segmented bi-exponential IVIM fit returning ``(D_mm2_s, f, Dstar_mm2_s)``.
+
+    Stage 1 fits ``ln(S) = ln(S_int) - b * D`` on ``b >= high_b_threshold`` to
+    obtain true tissue diffusivity ``D`` and ``f = clip(1 - S_int / S0, 0, 1)``.
+    Stage 2 fits the low-b vascular residual ``(S/S0 - (1-f) exp(-bD)) / f``
+    for the pseudo-diffusivity ``D*``.
+    """
+    mag = np.abs(np.asarray(images, dtype=float))
+    b = np.asarray(b_values_s_per_mm2, dtype=float).ravel()
+    if mag.shape[0] != b.size:
+        raise ValueError("images and b_values must have equal first dimension")
+    img_shape = mag.shape[1:]
+    if mask is None:
+        mask = np.ones(img_shape, dtype=bool)
+    else:
+        mask = np.asarray(mask, dtype=bool)
+
+    zero_sel = np.isclose(b, float(np.min(b)))
+    s0 = np.mean(mag[zero_sel], axis=0)
+    high_sel = b >= float(high_b_threshold)
+    low_sel = (b > float(np.min(b))) & (b < float(high_b_threshold))
+
+    d_map = np.full(img_shape, np.nan, dtype=float)
+    f_map = np.full(img_shape, np.nan, dtype=float)
+    dstar_map = np.full(img_shape, np.nan, dtype=float)
+
+    if np.unique(b[high_sel]).size < 2 or not np.any(low_sel):
+        return d_map, f_map, dstar_map
+
+    b_high = b[high_sel]
+    x_high = np.column_stack((np.ones_like(b_high), -b_high))
+    pinv_high = np.linalg.pinv(x_high)
+
+    valid = mask & (s0 > 0.0)
+    ys, xs = np.nonzero(valid)
+    if ys.size == 0:
+        return d_map, f_map, dstar_map
+
+    s_high = mag[high_sel][:, ys, xs]
+    ok_high = np.all(s_high > 0.0, axis=0)
+    if not np.any(ok_high):
+        return d_map, f_map, dstar_map
+
+    ys = ys[ok_high]
+    xs = xs[ok_high]
+    s_high = s_high[:, ok_high]
+    s0_v = s0[ys, xs]
+
+    coeffs = pinv_high @ np.log(s_high)
+    s_int = np.exp(coeffs[0])
+    d_est = np.clip(coeffs[1], 0.0, 20e-3)
+    f_est = np.clip(1.0 - s_int / np.maximum(s0_v, 1e-30), 0.0, 0.99)
+
+    d_map[ys, xs] = d_est
+    f_map[ys, xs] = f_est
+
+    # Stage 2: estimate D* from low-b residuals where f > 1%.
+    b_low = b[low_sel]
+    s_low = mag[low_sel][:, ys, xs] / np.maximum(s0_v[None, :], 1e-30)
+    tissue_pred = (1.0 - f_est[None, :]) * np.exp(-b_low[:, None] * d_est[None, :])
+    perf_resid = (s_low - tissue_pred) / np.maximum(f_est[None, :], 1e-6)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        log_resid = np.where(
+            perf_resid > 1e-3,
+            -np.log(np.clip(perf_resid, 1e-3, 1.0)) / b_low[:, None],
+            np.nan,
+        )
+    dstar_est = np.nanmedian(log_resid, axis=0)
+    dstar_est = np.where(
+        (f_est > 0.01) & np.isfinite(dstar_est),
+        np.clip(dstar_est, d_est, 200e-3),
+        np.nan,
+    )
+    dstar_map[ys, xs] = dstar_est
+    return d_map, f_map, dstar_map
+
+
+def _resolve_region_source(motion_phantom=None, phantom=None):
+    """Return ``(base_phantom, list_of_(name, mask, properties))``."""
+    if motion_phantom is not None:
+        return (
+            motion_phantom.phantom,
+            [
+                (r.name, np.asarray(r.mask, dtype=bool), dict(r.properties))
+                for r in motion_phantom.regions
+            ],
+        )
+    if phantom is None:
+        return None, []
+    meta = getattr(phantom, "metadata", None)
+    if isinstance(meta, dict) and isinstance(meta.get("phantom_design"), dict):
+        try:
+            from ..phantom_design import PhantomDesign
+
+            design = PhantomDesign.from_dict(
+                meta["phantom_design"],
+                legacy_field_strength_t=float(getattr(phantom, "field_strength", 3.0)),
+                legacy_nucleus=str(getattr(phantom, "nucleus", "H1")),
+            )
+            regions = [
+                (r["name"], np.asarray(r["mask"], dtype=bool), dict(r["properties"]))
+                for r in design.shape_regions()
+            ]
+            return phantom, regions
+        except Exception:
+            pass
+    return phantom, []
+
+
+def _region_masks_on_image(
+    result, motion_phantom, definitions, image_shape, phantom=None
+):
     """Resample each region mask (nearest voxel) onto the image grid ``[y, x]``.
 
     Masks are eroded by one image pixel where that leaves pixels, so the
     region means avoid partial-volume edges.
     """
-    if motion_phantom is None:
+    base_phantom, raw_regions = _resolve_region_source(motion_phantom, phantom)
+    if base_phantom is None or not raw_regions:
         return []
-    phantom = motion_phantom.phantom
-    shape = tuple(int(n) for n in phantom.shape)
-    fov = tuple(float(f) for f in phantom.fov)
+    shape = tuple(int(n) for n in base_phantom.shape)
+    fov = tuple(float(f) for f in base_phantom.fov)
     frames = result.cartesian_acquisition_frames
     acquisition = frames.acquisitions[0]
     read_fov, phase_fov = (float(v) for v in acquisition.fov_m)
@@ -121,13 +244,15 @@ def _region_masks_on_image(result, motion_phantom, definitions, image_shape):
         np.clip(iy, 0, shape[1] - 1), np.clip(ix, 0, shape[0] - 1), indexing="ij"
     )
     masks = []
-    for region in motion_phantom.regions:
-        mask = np.asarray(region.mask, dtype=bool)
+    for name, mask_arr, props in raw_regions:
+        mask = np.asarray(mask_arr, dtype=bool)
         if mask.ndim == 3:
             mask = mask[..., z_index if z_index is not None else 0]
         on_image = mask[cols, rows] & inside
+        if not np.any(on_image):
+            continue
         eroded = binary_erosion(on_image)
-        masks.append((region, eroded if eroded.any() else on_image))
+        masks.append((name, props, eroded if eroded.any() else on_image))
     return masks
 
 
@@ -143,14 +268,15 @@ def _signal_mask(reference, fraction=0.1):
     return magnitude > fraction * peak
 
 
-def _analyze_diffusion(result, definitions, motion_phantom):
+def _analyze_diffusion(result, definitions, motion_phantom, phantom=None):
     b_values, directions = diffusion_schedule_from_definitions(definitions)
     images = _reconstructed_images(result)
     if images.shape[0] != b_values.size:
         raise ValueError(
             f"{images.shape[0]} images for {b_values.size} b-values in the sequence"
         )
-    if np.unique(b_values).size < 2:
+    unique_b = np.unique(np.round(b_values, 3))
+    if unique_b.size < 2:
         raise ValueError("an ADC fit needs at least two different b-values")
     zero_b = np.isclose(b_values, b_values.min())
     mask = _signal_mask(np.abs(images[zero_b]).mean(axis=0))
@@ -163,6 +289,9 @@ def _analyze_diffusion(result, definitions, motion_phantom):
     note = "Trace ADC from a log-linear fit over all b-values."
     if unique_dirs.shape[0] >= 6:
         dti = fit_dti(images, b_values, directions, mask=mask)
+        fa = dti.fractional_anisotropy
+        pdir = np.abs(dti.principal_direction)
+        dec_rgb = np.clip(np.nan_to_num(pdir * fa[..., None], nan=0.0), 0.0, 1.0)
         maps.append(
             AnalysisMap(
                 "Mean diffusivity",
@@ -171,16 +300,30 @@ def _analyze_diffusion(result, definitions, motion_phantom):
                 (0.0, 3.0),
             )
         )
+        maps.append(AnalysisMap("Fractional anisotropy", fa, "", (0.0, 1.0)))
         maps.append(
-            AnalysisMap("Fractional anisotropy", dti.fractional_anisotropy, "", (0, 1))
+            AnalysisMap("DEC-FA (R=x G=y B=z)", dec_rgb, "", (0.0, 1.0), is_rgb=True)
         )
-        columns += ["MD measured", "FA measured", "FA expected"]
+        columns += ["MD measured", "FA measured", "FA expected", "λ₁", "λ₂", "λ₃"]
         note = "Trace ADC and diffusion tensor fit (b = 0 plus ≥ 6 directions)."
+
+    # Check if b-value schedule supports segmented IVIM fit (>=4 unique b with low & high b).
+    ivim_result = None
+    low_b = unique_b[(unique_b > unique_b.min()) & (unique_b < 200.0)]
+    high_b = unique_b[unique_b >= 200.0]
+    if unique_b.size >= 4 and low_b.size >= 1 and high_b.size >= 2:
+        d_ivim, f_ivim, dstar_ivim = fit_ivim(images, b_values, mask=mask)
+        ivim_result = (d_ivim, f_ivim, dstar_ivim)
+        maps.append(AnalysisMap("IVIM D", d_ivim * 1e3, "10⁻³ mm²/s", (0.0, 3.0)))
+        maps.append(AnalysisMap("IVIM f", f_ivim * 100.0, "%", (0.0, 50.0)))
+        maps.append(AnalysisMap("IVIM D*", dstar_ivim * 1e3, "10⁻³ mm²/s", (0.0, 40.0)))
+        columns += ["IVIM f (%)", "IVIM f expected (%)", "IVIM D*"]
+        note += " Segmented bi-exponential IVIM fit included."
+
     rows = []
-    for region, region_mask in _region_masks_on_image(
-        result, motion_phantom, definitions, adc.shape
+    for name, properties, region_mask in _region_masks_on_image(
+        result, motion_phantom, definitions, adc.shape, phantom=phantom
     ):
-        properties = region.properties
         values = {
             "ADC measured": _region_mean(adc, region_mask) * 1e3,
             "ADC expected": float(properties.get("adc_mm2_s", np.nan)) * 1e3,
@@ -191,7 +334,23 @@ def _analyze_diffusion(result, definitions, motion_phantom):
             )
             values["FA measured"] = _region_mean(dti.fractional_anisotropy, region_mask)
             values["FA expected"] = float(properties.get("fractional_anisotropy", 0.0))
-        rows.append((region.name, values))
+            values["λ₁"] = (
+                _region_mean(dti.eigenvalues_mm2_s[..., 0], region_mask) * 1e3
+            )
+            values["λ₂"] = (
+                _region_mean(dti.eigenvalues_mm2_s[..., 1], region_mask) * 1e3
+            )
+            values["λ₃"] = (
+                _region_mean(dti.eigenvalues_mm2_s[..., 2], region_mask) * 1e3
+            )
+        if ivim_result is not None:
+            _, f_ivim, dstar_ivim = ivim_result
+            values["IVIM f (%)"] = _region_mean(f_ivim, region_mask) * 100.0
+            values["IVIM f expected (%)"] = (
+                float(properties.get("ivim_fraction", np.nan)) * 100.0
+            )
+            values["IVIM D*"] = _region_mean(dstar_ivim, region_mask) * 1e3
+        rows.append((name, values))
     if rows:
         note += " Diffusivities in 10⁻³ mm²/s."
     repetition_time_s = float(_lowered(definitions).get("repetitiontime", np.inf))
@@ -204,7 +363,16 @@ def _analyze_diffusion(result, definitions, motion_phantom):
     return DiffusionPerfusionAnalysis(DWI_KIND, maps, tuple(columns), rows, note)
 
 
-def _analyze_asl(result, definitions, motion_phantom):
+def _analyze_asl(
+    result,
+    definitions,
+    motion_phantom,
+    phantom=None,
+    *,
+    blood_t1_s: float = 1.65,
+    partition_coefficient: float = 0.9,
+    inversion_efficiency: float = 0.95,
+):
     from ..motion_phantoms import expected_fair_delta_m
 
     types = asl_image_types_from_definitions(definitions)
@@ -223,14 +391,21 @@ def _analyze_asl(result, definitions, motion_phantom):
         if np.isfinite(inversion_time_s):
             perfusion = np.where(
                 mask,
-                fair_perfusion_ml_100g_min(relative, inversion_time_s=inversion_time_s),
+                fair_perfusion_ml_100g_min(
+                    relative,
+                    inversion_time_s=inversion_time_s,
+                    blood_t1_s=float(blood_t1_s),
+                    partition_coefficient_ml_g=float(partition_coefficient),
+                    inversion_efficiency=float(inversion_efficiency),
+                ),
                 np.nan,
             )
             maps.insert(1, AnalysisMap("Perfusion (FAIR)", perfusion, "ml/100 g/min"))
         columns = ["ΔM/M0 measured", "ΔM/M0 expected", "Perfusion"]
         note = (
-            "ΔM = mean(control) − mean(label); ΔM/M0 in %. Perfusion from the "
-            "single-TI FAIR model (blood T1 1.65 s, λ 0.9 ml/g, α 0.95); the "
+            f"ΔM = mean(control) − mean(label); ΔM/M0 in %. Perfusion from the "
+            f"single-TI FAIR model (blood T1 {blood_t1_s:.2f} s, "
+            f"λ {partition_coefficient:.2f} ml/g, α {inversion_efficiency:.2f}); "
             "expected ΔM/M0 is the plug-flow value of the phantom."
         )
     else:
@@ -239,10 +414,9 @@ def _analyze_asl(result, definitions, motion_phantom):
     slice_thickness = float(lowered.get("slicethickness", np.nan))
     slab_factor = float(lowered.get("inversionslabfactor", np.nan))
     rows = []
-    for region, region_mask in _region_masks_on_image(
-        result, motion_phantom, definitions, difference.delta_m.shape
+    for name, properties, region_mask in _region_masks_on_image(
+        result, motion_phantom, definitions, difference.delta_m.shape, phantom=phantom
     ):
-        properties = region.properties
         values = {}
         if relative is not None:
             values["ΔM/M0 measured"] = _region_mean(relative, region_mask) * 100.0
@@ -260,33 +434,53 @@ def _analyze_asl(result, definitions, motion_phantom):
                         inversion_time_s=inversion_time_s,
                         slice_thickness_m=slice_thickness,
                         slab_thickness_m=slab_factor * slice_thickness,
+                        fluid_t1_s=float(blood_t1_s),
                     )
                 )
             if perfusion is not None:
                 values["Perfusion"] = _region_mean(perfusion, region_mask)
         else:
             values["ΔM/M0 measured"] = float("nan")
-        rows.append((region.name, values))
+        rows.append((name, values))
     return DiffusionPerfusionAnalysis(ASL_KIND, maps, tuple(columns), rows, note)
 
 
-def analyze_diffusion_perfusion(result, definitions, motion_phantom=None):
-    """Return the ADC/DTI or FAIR analysis of ``result``, or ``None``."""
+def analyze_diffusion_perfusion(
+    result,
+    definitions,
+    motion_phantom=None,
+    *,
+    phantom=None,
+    blood_t1_s: float = 1.65,
+    partition_coefficient: float = 0.9,
+    inversion_efficiency: float = 0.95,
+):
+    """Return the ADC/DTI/IVIM or FAIR ASL analysis of ``result``, or ``None``."""
     kind = analysis_kind(definitions)
     if kind == DWI_KIND:
-        return _analyze_diffusion(result, definitions, motion_phantom)
+        return _analyze_diffusion(result, definitions, motion_phantom, phantom=phantom)
     if kind == ASL_KIND:
-        return _analyze_asl(result, definitions, motion_phantom)
+        return _analyze_asl(
+            result,
+            definitions,
+            motion_phantom,
+            phantom=phantom,
+            blood_t1_s=blood_t1_s,
+            partition_coefficient=partition_coefficient,
+            inversion_efficiency=inversion_efficiency,
+        )
     return None
 
 
 class DiffusionPerfusionAnalysisView(QWidget):
-    """Parameter maps and region table of a diffusion or ASL run."""
+    """Parameter maps, FAIR parameter bar and region table of a DWI or ASL run."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.analysis: Optional[DiffusionPerfusionAnalysis] = None
+        self._last_run_context = None  # (result, definitions, motion_phantom, phantom)
         layout = QVBoxLayout(self)
+
         row = QHBoxLayout()
         row.addWidget(QLabel("Map"))
         self.map_combo = QComboBox()
@@ -294,6 +488,42 @@ class DiffusionPerfusionAnalysisView(QWidget):
         self.map_combo.currentIndexChanged.connect(self._show_selected_map)
         row.addWidget(self.map_combo, 1)
         layout.addLayout(row)
+
+        # Inline FAIR quantification parameter bar (visible for ASL runs).
+        self.asl_params_bar = QWidget()
+        asl_row = QHBoxLayout(self.asl_params_bar)
+        asl_row.setContentsMargins(0, 0, 0, 0)
+        self.asl_blood_t1_ms = QDoubleSpinBox()
+        self.asl_blood_t1_ms.setRange(100.0, 10000.0)
+        self.asl_blood_t1_ms.setDecimals(0)
+        self.asl_blood_t1_ms.setSingleStep(50.0)
+        self.asl_blood_t1_ms.setValue(1650.0)
+        self.asl_blood_t1_ms.setSuffix(" ms")
+        self.asl_blood_t1_ms.setKeyboardTracking(False)
+        self.asl_lambda_spin = QDoubleSpinBox()
+        self.asl_lambda_spin.setRange(0.1, 2.0)
+        self.asl_lambda_spin.setDecimals(2)
+        self.asl_lambda_spin.setSingleStep(0.05)
+        self.asl_lambda_spin.setValue(0.90)
+        self.asl_lambda_spin.setSuffix(" ml/g")
+        self.asl_lambda_spin.setKeyboardTracking(False)
+        self.asl_alpha_spin = QDoubleSpinBox()
+        self.asl_alpha_spin.setRange(0.1, 1.0)
+        self.asl_alpha_spin.setDecimals(2)
+        self.asl_alpha_spin.setSingleStep(0.05)
+        self.asl_alpha_spin.setValue(0.95)
+        self.asl_alpha_spin.setKeyboardTracking(False)
+        for lbl, w in (
+            ("Blood T1", self.asl_blood_t1_ms),
+            ("λ", self.asl_lambda_spin),
+            ("α", self.asl_alpha_spin),
+        ):
+            asl_row.addWidget(QLabel(lbl))
+            asl_row.addWidget(w)
+            w.valueChanged.connect(self._recompute_asl_quantification)
+        asl_row.addStretch(1)
+        self.asl_params_bar.hide()
+        layout.addWidget(self.asl_params_bar)
 
         splitter = QSplitter(Qt.Horizontal)
         image_panel = QWidget()
@@ -327,12 +557,14 @@ class DiffusionPerfusionAnalysisView(QWidget):
         self.info.setWordWrap(True)
         layout.addWidget(self.info)
         self.clear(
-            "Run a Diffusion SE-EPI or FAIR ASL sequence to see ADC/FA or "
-            "ΔM/M0 and perfusion maps here."
+            "Run a Diffusion SE-EPI or FAIR ASL sequence to see ADC/FA/DEC-FA/IVIM "
+            "or ΔM/M0 and perfusion maps here."
         )
 
     def clear(self, message: str = "") -> None:
         self.analysis = None
+        self._last_run_context = None
+        self.asl_params_bar.hide()
         self.map_combo.blockSignals(True)
         self.map_combo.clear()
         self.map_combo.blockSignals(False)
@@ -343,18 +575,49 @@ class DiffusionPerfusionAnalysisView(QWidget):
         self.table.setColumnCount(0)
         self.info.setText(message)
 
+    def set_run_context(
+        self, result, definitions, motion_phantom=None, phantom=None
+    ) -> None:
+        self._last_run_context = (result, definitions, motion_phantom, phantom)
+
     def set_analysis(self, analysis: DiffusionPerfusionAnalysis) -> None:
         self.analysis = analysis
+        self.asl_params_bar.setVisible(analysis.kind == ASL_KIND)
+        current_name = self.map_combo.currentText()
         self.map_combo.blockSignals(True)
         self.map_combo.clear()
         for item in analysis.maps:
             label = f"{item.name} ({item.unit})" if item.unit else item.name
             self.map_combo.addItem(label)
+        idx = self.map_combo.findText(current_name)
+        if idx >= 0:
+            self.map_combo.setCurrentIndex(idx)
         self.map_combo.blockSignals(False)
         self.map_combo.setEnabled(bool(analysis.maps))
         self._fill_table(analysis)
         self.info.setText(analysis.note)
         self._show_selected_map()
+
+    def _recompute_asl_quantification(self, *_args) -> None:
+        if self._last_run_context is None:
+            return
+        result, definitions, motion_phantom, phantom = self._last_run_context
+        if analysis_kind(definitions) != ASL_KIND:
+            return
+        try:
+            updated = analyze_diffusion_perfusion(
+                result,
+                definitions,
+                motion_phantom,
+                phantom=phantom,
+                blood_t1_s=self.asl_blood_t1_ms.value() * 1e-3,
+                partition_coefficient=self.asl_lambda_spin.value(),
+                inversion_efficiency=self.asl_alpha_spin.value(),
+            )
+        except Exception:
+            return
+        if updated is not None:
+            self.set_analysis(updated)
 
     def _fill_table(self, analysis):
         columns = ("Region",) + tuple(analysis.columns)
@@ -379,6 +642,16 @@ class DiffusionPerfusionAnalysisView(QWidget):
         index = max(0, self.map_combo.currentIndex())
         item = self.analysis.maps[index]
         values = np.asarray(item.values, dtype=float)
+        if item.is_rgb and values.ndim == 3 and values.shape[-1] == 3:
+            rgb = np.clip(np.nan_to_num(values, nan=0.0), 0.0, 1.0)
+            # Transpose spatial axes [y, x, 3] -> [x, y, 3] for ImageItem.
+            self.image_item.setImage(
+                np.transpose(rgb, (1, 0, 2)), autoLevels=False, levels=(0.0, 1.0)
+            )
+            self.colorbar.hide()
+            self.plot.setTitle(self.map_combo.currentText())
+            return
+        self.colorbar.show()
         finite = values[np.isfinite(values)]
         if item.levels is not None:
             levels = item.levels

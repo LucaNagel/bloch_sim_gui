@@ -295,6 +295,11 @@ def test_example_simulates_with_expected_physics(name):
             phantom,
             simulation_timestep_s=0.5,
         )
+        if phantom.contrast_relaxation is not None:
+            mz = result.final_pool_magnetization[..., 2]
+            assert np.all(np.isfinite(mz))
+            assert float(np.max(np.abs(mz))) > 0.0
+            return
         names = [pool.name for pool in phantom.pools]
         lactate = result.final_pool_magnetization[names.index("Lactate"), ..., 2]
         kpl = phantom.kpl_map_s_inv

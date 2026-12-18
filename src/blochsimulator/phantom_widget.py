@@ -60,8 +60,16 @@ from .ui.phantom_designer import (
 )
 from .ui.mouse_phantom_designer import MousePhantomDesignerDialog
 from .head_phantom import HeadPhantomConfig, HumanHeadPhantom
+from .motion_phantoms import (
+    make_diffusion_phantom_design,
+    make_perfusion_flow_phantom_design,
+)
 from .ui.head_phantom_designer import HeadPhantomDesignerDialog
-from .ui.volume_viewer import PhantomInspectorWidget, anatomy_label_lookup_table
+from .ui.volume_viewer import (
+    PhantomInspectorWidget,
+    anatomy_label_lookup_table,
+    phantom_motion_property_maps,
+)
 from .ui.widgets import compact_image_histogram
 from .ui.default_settings import WorkspaceDefaults
 from .units import NUCLEUS_GAMMA_HZ_PER_T
@@ -121,6 +129,8 @@ class PhantomCreatorWidget(QGroupBox):
     field_strength_changed = pyqtSignal(float)
     nucleus_changed = pyqtSignal(str)
     PHANTOM_DESIGNER_TYPE = "Phantom Designer..."
+    DIFFUSION_PHANTOM_TYPE = "Diffusion Phantom (ADC / DTI)..."
+    PERFUSION_PHANTOM_TYPE = "Perfusion Phantom (ASL / DCE)..."
     MOUSE_PERFUSION_TYPE = "Mouse Perfusion Phantom..."
     HEAD_PHANTOM_TYPE = "Human Head Phantom..."
     LOAD_FROM_FILE_TYPE = "Load from File..."
@@ -153,6 +163,8 @@ class PhantomCreatorWidget(QGroupBox):
         self.type_combo.addItems(
             [
                 self.PHANTOM_DESIGNER_TYPE,
+                self.DIFFUSION_PHANTOM_TYPE,
+                self.PERFUSION_PHANTOM_TYPE,
                 self.MOUSE_PERFUSION_TYPE,
                 self.HEAD_PHANTOM_TYPE,
                 "Shepp-Logan 2D",
@@ -271,6 +283,8 @@ class PhantomCreatorWidget(QGroupBox):
         """Update UI based on selected phantom type."""
         external_editor = type_name in {
             self.PHANTOM_DESIGNER_TYPE,
+            self.DIFFUSION_PHANTOM_TYPE,
+            self.PERFUSION_PHANTOM_TYPE,
             self.MOUSE_PERFUSION_TYPE,
             self.HEAD_PHANTOM_TYPE,
             self.LOAD_FROM_FILE_TYPE,
@@ -301,6 +315,8 @@ class PhantomCreatorWidget(QGroupBox):
             self.resolution_spin.setMaximum(256)
         if type_name in {
             self.PHANTOM_DESIGNER_TYPE,
+            self.DIFFUSION_PHANTOM_TYPE,
+            self.PERFUSION_PHANTOM_TYPE,
             self.MOUSE_PERFUSION_TYPE,
             self.HEAD_PHANTOM_TYPE,
         }:
@@ -356,6 +372,22 @@ class PhantomCreatorWidget(QGroupBox):
             return
         if phantom_type == self.PHANTOM_DESIGNER_TYPE:
             self._open_spectral_designer()
+            return
+        if phantom_type == self.DIFFUSION_PHANTOM_TYPE:
+            self._open_spectral_designer(
+                design=make_diffusion_phantom_design(
+                    field_strength_t=self.get_field_strength()
+                ),
+                initial_tab="diffusion",
+            )
+            return
+        if phantom_type == self.PERFUSION_PHANTOM_TYPE:
+            self._open_spectral_designer(
+                design=make_perfusion_flow_phantom_design(
+                    field_strength_t=self.get_field_strength()
+                ),
+                initial_tab="perfusion",
+            )
             return
         if phantom_type == self.MOUSE_PERFUSION_TYPE:
             self._open_mouse_designer()
@@ -455,7 +487,7 @@ class PhantomCreatorWidget(QGroupBox):
             except Exception as e:
                 QMessageBox.critical(self, "Error", f"Failed to save phantom:\n{e}")
 
-    def _open_spectral_designer(self, design=None):
+    def _open_spectral_designer(self, design=None, *, initial_tab=None):
         sequence_widget = getattr(self.window(), "sequence_simulation_widget", None)
         sequence_reference_ppm = (
             None
@@ -473,6 +505,10 @@ class PhantomCreatorWidget(QGroupBox):
                 else sequence_widget.current_sequence_geometry()
             ),
         )
+        if initial_tab == "diffusion":
+            dialog.tabs.setCurrentWidget(dialog.diffusion_tab)
+        elif initial_tab == "perfusion":
+            dialog.tabs.setCurrentWidget(dialog.perfusion_tab)
         if design is None:
             dialog.design.field_strength_t = self.get_field_strength()
             dialog.field_strength_t.setValue(self.get_field_strength())
@@ -652,8 +688,14 @@ class PhantomCreatorWidget(QGroupBox):
                 editable = True
             except ValueError:
                 pass
+        editable_types = {expected_type}
+        if expected_type == self.PHANTOM_DESIGNER_TYPE:
+            editable_types |= {
+                self.DIFFUSION_PHANTOM_TYPE,
+                self.PERFUSION_PHANTOM_TYPE,
+            }
         self.edit_btn.setVisible(
-            editable and self.type_combo.currentText() == expected_type
+            editable and self.type_combo.currentText() in editable_types
         )
         self.edit_btn.setEnabled(editable)
 
@@ -888,11 +930,17 @@ class PhantomViewerWidget(QWidget):
     )
 
     def _update_property_choices(self, phantom) -> None:
-        """Offer the anatomy labels of anatomical phantoms and open on them."""
+        """Offer the anatomy labels and motion/DCE maps of the phantom."""
         has_labels = getattr(phantom, "anatomy_labels", None) is not None
         views = list(self.PROPERTY_VIEWS)
         if has_labels:
             views.insert(0, "Anatomy labels")
+        self._motion_property_maps = {
+            label: (arr, unit)
+            for label, arr, unit in phantom_motion_property_maps(phantom)
+        }
+        for label in self._motion_property_maps:
+            views.append(label)
         current = self.prop_combo.currentText()
         with QSignalBlocker(self.prop_combo):
             self.prop_combo.clear()
@@ -1039,6 +1087,8 @@ class PhantomViewerWidget(QWidget):
             return self.phantom.effective_df_map, "Hz"
         if "Mask" in view:
             return self.phantom.mask.astype(float), ""
+        if view in getattr(self, "_motion_property_maps", {}):
+            return self._motion_property_maps[view]
         raise AttributeError(view)
 
     def _display_property_map(self, image_view, data, unit):

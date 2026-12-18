@@ -201,6 +201,24 @@ SEQUENCES: Dict[str, SequenceEntry] = {
         "Inversion times series with an EPI, GRE-line or TurboFLASH readout; "
         "other parameters go to the EPI (readout 'epi') or FLASH builder.",
     ),
+    "diffusion_epi": SequenceEntry(
+        "blochsimulator.sequence.diffusion_epi",
+        "make_pulseq_diffusion_epi",
+        "Diffusion SE-EPI (2D, ADC / DTI / IVIM)",
+        "diffusion",
+        "Diffusion SE-EPI (2D, ADC/DTI)",
+        "Stejskal-Tanner pulsed-gradient spin-echo EPI with configurable "
+        "b-values and directions ('x', 'y', 'z', 'xyz', '6dir' or custom array).",
+    ),
+    "fair_asl": SequenceEntry(
+        "blochsimulator.sequence.asl",
+        "make_pulseq_fair_asl",
+        "FAIR ASL (2D EPI perfusion)",
+        "perfusion",
+        "FAIR ASL (2D EPI)",
+        "Flow-sensitive alternating inversion recovery pulsed ASL with "
+        "hyperbolic-secant inversion, control/label pairs, M0 scans and EPI readout.",
+    ),
     "slice_selection": SequenceEntry(
         _PB,
         "make_pulseq_slice_selection",
@@ -248,6 +266,15 @@ _COMMON_DESCRIPTIONS = {
     "centric); the builder lists the accepted values on error.",
     "encoding_axes": "Physical axes for read, phase, slice, e.g. "
     '["+x", "+y", "+z"].',
+    "b_values_s_per_mm2": "Diffusion b-values in s/mm², e.g. [0, 500, 1000] (b=0 once, b>0 per direction).",
+    "diffusion_directions": "Direction set ('x', 'y', 'z', 'xyz', '6dir') or an (n, 3) list of scanner-frame vectors.",
+    "diffusion_gradient_duration_s": "Duration δ of each Stejskal-Tanner diffusion lobe (null: shortest).",
+    "diffusion_gradient_amplitude_fraction": "Fraction of scanner max_grad used when solving shortest δ.",
+    "inversion_time_s": "FAIR inversion time TI (s) from inversion centre to first slice excitation.",
+    "label_control_pairs": "Number of FAIR control/label pairs acquired.",
+    "m0_scans": "Number of uninverted M0 reference scans acquired at the end.",
+    "inversion_slab_factor": "Control slab thickness as a multiple of the imaging slice package thickness.",
+    "dummy_scans": "Unrecorded steady-state preparation volumes run before the first ADC.",
     "voxel_size_m": "PRESS voxel edge lengths (x, y, z).",
     "voxel_offset_m": "PRESS voxel centre offset (x, y, z).",
 }
@@ -312,6 +339,19 @@ def _json_type(annotation: str, default: Any) -> Dict[str, Any]:
             "items": {"type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z"]},
             "minItems": 3,
             "maxItems": 3,
+        }
+    elif (
+        "str|Sequence[Sequence[float]]" in text
+        or "Sequence[Sequence[float]]|str" in text
+    ):
+        schema = {
+            "anyOf": [
+                {"type": "string", "enum": ["x", "y", "z", "xyz", "6dir"]},
+                {
+                    "type": "array",
+                    "items": {"type": "array", "items": {"type": "number"}},
+                },
+            ]
         }
     elif text.startswith("float|Sequence[float]") or text.startswith(
         "Sequence[float]|float"
@@ -542,9 +582,17 @@ def _check_value(name: str, value: Any, spec: Mapping[str, Any]) -> Optional[str
     if value is None:
         return None if "null" in kinds or not kind else "must not be null"
     if "anyOf" in spec:
-        if isinstance(value, bool) or not isinstance(value, (int, float, list)):
-            return "must be a number or a list of numbers"
-        return None
+        branches = spec["anyOf"]
+        if any(_check_value(name, value, branch) is None for branch in branches):
+            return None
+        if any(branch.get("type") == "string" for branch in branches):
+            allowed = next(
+                (branch["enum"] for branch in branches if "enum" in branch), None
+            )
+            if allowed:
+                return f"must be one of {', '.join(allowed)} or a list of 3D vectors"
+            return "must be a string or a list"
+        return "must be a number or a list of numbers"
     if "boolean" in kinds:
         return None if isinstance(value, bool) else "must be true or false"
     if "integer" in kinds:
@@ -950,6 +998,12 @@ _SUMMARY_DEFINITIONS = {
     "EchoSpacing": "echo_spacing_s",
     "VoxelSize": "voxel_size_m",
     "InversionTimes": "inversion_times_s",
+    "InversionTime": "inversion_time_s",
+    "InversionSlabFactor": "inversion_slab_factor",
+    "ASLImageTypes": "asl_image_types",
+    "DiffusionBValues": "diffusion_b_values_s_per_mm2",
+    "DiffusionGradientDuration": "diffusion_gradient_duration_s",
+    "DiffusionGradientSeparation": "diffusion_gradient_separation_s",
 }
 
 

@@ -1,0 +1,23 @@
+{
+  "title": "1H Diffusion SE-EPI (2D, 6-direction DTI)",
+  "description": "Stejskal-Tanner spin-echo EPI at b = 0 and 1000 s/mm² along 6 non-collinear directions for ADC, MD and FA mapping on a 150 mm FOV.",
+  "design": {
+    "schema_version": 1,
+    "sequence": "diffusion_epi",
+    "nucleus": "H1",
+    "scanner": {
+      "max_grad_mtm": 40,
+      "max_slew_tms": 150
+    },
+    "parameters": {
+      "fov_m": [0.15, 0.15],
+      "matrix": [32, 32],
+      "sampling_bandwidth_hz": 50000,
+      "b_values_s_per_mm2": [0.0, 1000.0],
+      "diffusion_directions": "6dir",
+      "slice_thickness_m": 0.005,
+      "repetition_time_s": 3.0,
+      "dummy_scans": 1
+    }
+  }
+}

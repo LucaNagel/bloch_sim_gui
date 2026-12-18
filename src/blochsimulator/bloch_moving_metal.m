@@ -184,13 +184,15 @@ typedef struct {
     uint32_t off_gi_restricted;
     uint32_t off_gi_contrast_comp;
 
-    /* Checkpoint / final output flags */
+    /* Checkpoint / final output flags & command-buffer op-slice window */
     uint32_t has_ckpt_mc;
     uint32_t has_ckpt_pos;
     uint32_t has_ckpt_comp;
     uint32_t has_final_phys;
-    uint32_t pad_end0;
-    uint32_t pad_end1;
+    uint32_t op_begin;
+    uint32_t op_end;
+    uint32_t sub_begin;
+    uint32_t sub_end;
 } MovingMetalParams;
 
 static NSString *const kMovingMetalSource = @R"MSL(
@@ -395,8 +397,10 @@ struct MovingMetalParams {
     uint has_ckpt_pos;
     uint has_ckpt_comp;
     uint has_final_phys;
-    uint pad_end0;
-    uint pad_end1;
+    uint op_begin;
+    uint op_end;
+    uint sub_begin;
+    uint sub_end;
 };
 
 /* =========================================================================
@@ -1411,11 +1415,13 @@ kernel void bloch_moving_metal_kernel(
 
     device float *out_r = adc_buckets_r + (size_t)tg_id * bucket_stride;
     device float *out_i = adc_buckets_i + (size_t)tg_id * bucket_stride;
-    for (size_t idx = lid; idx < bucket_stride; idx += 128u) {
-        out_r[idx] = 0.0f;
-        out_i[idx] = 0.0f;
+    if (P.op_begin == 0u && P.sub_begin == 0u) {
+        for (size_t idx = lid; idx < bucket_stride; idx += 128u) {
+            out_r[idx] = 0.0f;
+            out_i[idx] = 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_device);
     }
-    threadgroup_barrier(mem_flags::mem_device);
 
     uint n_blocks = (N + 127u) / 128u;
     uint blocks_per_tg = (n_blocks + P.n_buckets - 1u) / P.n_buckets;
@@ -1456,7 +1462,7 @@ kernel void bloch_moving_metal_kernel(
             mc[p] = (active && FC_TRACK_CONC != 0) ? mc_arr[p * N + sid] : float2(0.0f);
         }
 
-        for (uint k = 0; k < P.nops; k++) {
+        for (uint k = P.op_begin; k < P.op_end; k++) {
             MovingMetalOp op = ops[k];
             if (op.kind == 0) { // OP_FREE
                 if (active && op.dt.x > 0.0f) {
@@ -1468,22 +1474,26 @@ kernel void bloch_moving_metal_kernel(
                     if (P.motion_flags != 0u && op.dt.x > step_cap * (1.0f + 1e-5f)) {
                         n_sub = max(1u, uint(ceil(op.dt.x / step_cap - 1e-5f)));
                     }
+                    uint s0 = (k == P.op_begin) ? min(n_sub, P.sub_begin) : 0u;
+                    uint s1 = (k + 1u == P.op_end) ? min(n_sub, P.sub_end) : n_sub;
                     if (n_sub == 1u) {
-                        advance_motion_and_free(
-                            P, grid_f32, grid_i32, pulse_knots,
-                            v_segs, v_edges, v_nodes, v_out_edges, v_out_cdf,
-                            org_meta, org_pos, org_cdf,
-                            gspin, k, 0u, op.t_start, op.dt,
-                            op.gx, op.gy, op.gz,
-                            spin_r1, spin_r2, spin_df, spin_eq,
-                            weight, init_pol, birth_t, r_norm, azim,
-                            comp, edge_id, edge_s, px, py, pz,
-                            mx, my, mz, mc
-                        );
-                    } else {
+                        if (s0 == 0u && s1 > 0u) {
+                            advance_motion_and_free(
+                                P, grid_f32, grid_i32, pulse_knots,
+                                v_segs, v_edges, v_nodes, v_out_edges, v_out_cdf,
+                                org_meta, org_pos, org_cdf,
+                                gspin, k, 0u, op.t_start, op.dt,
+                                op.gx, op.gy, op.gz,
+                                spin_r1, spin_r2, spin_df, spin_eq,
+                                weight, init_pol, birth_t, r_norm, azim,
+                                comp, edge_id, edge_s, px, py, pz,
+                                mx, my, mz, mc
+                            );
+                        }
+                    } else if (s1 > s0) {
                         float inv_n = 1.0f / float(n_sub);
                         float2 h_ds = ds_mul_f(op.dt, inv_n);
-                        for (uint sub = 0u; sub < n_sub; sub++) {
+                        for (uint sub = s0; sub < s1; sub++) {
                             float2 t_sub = ds_add(op.t_start, ds_mul_f(h_ds, float(sub)));
                             advance_motion_and_free(
                                 P, grid_f32, grid_i32, pulse_knots,
@@ -1500,17 +1510,23 @@ kernel void bloch_moving_metal_kernel(
                     }
                 }
             } else if (op.kind == 2) { // OP_RF_BLOCK
-                if (active) {
+                if (active && op.count > 0) {
+                    uint count_u = uint(op.count);
+                    uint j0 = (k == P.op_begin) ? min(count_u, P.sub_begin) : 0u;
+                    uint j1 = (k + 1u == P.op_end) ? min(count_u, P.sub_end) : count_u;
                     int base = op.arg0;
                     float2 t_cur = op.t_start;
-                    for (int j = 0; j < op.count; j++) {
-                        MovingMetalRfStep st = rfs[base + j];
+                    for (uint j = 0u; j < j0; j++) {
+                        t_cur = ds_add(t_cur, rfs[base + int(j)].dt);
+                    }
+                    for (uint j = j0; j < j1; j++) {
+                        MovingMetalRfStep st = rfs[base + int(j)];
                         float2 h_ds = ds_mul_f(st.dt, 0.5f);
                         advance_motion_and_free(
                             P, grid_f32, grid_i32, pulse_knots,
                             v_segs, v_edges, v_nodes, v_out_edges, v_out_cdf,
                             org_meta, org_pos, org_cdf,
-                            gspin, k, uint(2 * j), t_cur, h_ds,
+                            gspin, k, 2u * j, t_cur, h_ds,
                             st.gx, st.gy, st.gz,
                             spin_r1, spin_r2, spin_df, spin_eq,
                             weight, init_pol, birth_t, r_norm, azim,
@@ -1534,7 +1550,7 @@ kernel void bloch_moving_metal_kernel(
                             P, grid_f32, grid_i32, pulse_knots,
                             v_segs, v_edges, v_nodes, v_out_edges, v_out_cdf,
                             org_meta, org_pos, org_cdf,
-                            gspin, k, uint(2 * j + 1), ds_add(t_cur, h_ds), h_ds,
+                            gspin, k, 2u * j + 1u, ds_add(t_cur, h_ds), h_ds,
                             st.gx, st.gy, st.gz,
                             spin_r1, spin_r2, spin_df, spin_eq,
                             weight, init_pol, birth_t, r_norm, azim,
@@ -2178,56 +2194,186 @@ int bloch_moving_run_metal(const bloch_moving_run_t *run, char *err_buf, size_t 
             for (int32_t i = 0; i < m->n_organ_voxels; i++) dc[i] = (float)m->organ_voxel_cdf[i];
         }
 
-        /* Encode and submit compute command buffer */
-        double t0 = mov_monotonic_seconds();
-        id<MTLCommandBuffer> cmd = [g_mov_queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-        [enc setComputePipelineState:pso];
-        [enc setBytes:&P length:sizeof(P) atIndex:0];
-        [enc setBuffer:b_px offset:0 atIndex:1];
-        [enc setBuffer:b_py offset:0 atIndex:2];
-        [enc setBuffer:b_pz offset:0 atIndex:3];
-        [enc setBuffer:b_mx offset:0 atIndex:4];
-        [enc setBuffer:b_my offset:0 atIndex:5];
-        [enc setBuffer:b_mz offset:0 atIndex:6];
-        [enc setBuffer:b_mc offset:0 atIndex:7];
-        [enc setBuffer:b_comp offset:0 atIndex:8];
-        [enc setBuffer:b_eid offset:0 atIndex:9];
-        [enc setBuffer:b_es offset:0 atIndex:10];
-        [enc setBuffer:b_pscal offset:0 atIndex:11];
-        [enc setBuffer:b_grid offset:0 atIndex:12];
-        [enc setBuffer:b_grid_i32 offset:0 atIndex:13];
-        [enc setBuffer:b_ops offset:0 atIndex:14];
-        [enc setBuffer:b_rfs offset:0 atIndex:15];
-        [enc setBuffer:b_pulse offset:0 atIndex:16];
-        [enc setBuffer:b_vsegs offset:0 atIndex:17];
-        [enc setBuffer:b_vedges offset:0 atIndex:18];
-        [enc setBuffer:b_vnodes offset:0 atIndex:19];
-        [enc setBuffer:b_vout_e offset:0 atIndex:20];
-        [enc setBuffer:b_vout_c offset:0 atIndex:21];
-        [enc setBuffer:b_org_m offset:0 atIndex:22];
-        [enc setBuffer:b_org_p offset:0 atIndex:23];
-        [enc setBuffer:b_org_c offset:0 atIndex:24];
-        [enc setBuffer:b_adcr offset:0 atIndex:25];
-        [enc setBuffer:b_adci offset:0 atIndex:26];
-        [enc setBuffer:b_ckpt_m offset:0 atIndex:27];
-        [enc setBuffer:b_ckpt_pos offset:0 atIndex:28];
-        [enc setBuffer:b_ckpt_comp offset:0 atIndex:29];
+        /* Zero ADC accumulation buckets once across all command-buffer slices */
+        memset(b_adcr.contents, 0, part_sig_sz);
+        memset(b_adci.contents, 0, part_sig_sz);
 
+        /* Slice [0, nops) (and oversized single OP_FREE / OP_RF_BLOCK ops) into
+         * short ~50 ms Metal command buffers so macOS WindowServer and
+         * IOKitWaitQuiet always preempt cleanly on unified Apple Silicon GPUs.
+         */
+        uint64_t n_eff = (uint64_t)((N + (int64_t)MOV_TG_SIZE - 1) / (int64_t)MOV_TG_SIZE) * (uint64_t)MOV_TG_SIZE;
+        uint64_t substep_unit = 2ull + 3ull * (uint64_t)npools + (track_conc ? 2ull * (uint64_t)npools : 0ull);
+        if (P.use_grid_fields != 0u) {
+            if (P.off_g_b0 != MOV_ABSENT) substep_unit += 8ull;
+            if (P.off_g_chem != MOV_ABSENT) substep_unit += (uint64_t)npools;
+            if (P.off_g_conv != MOV_ABSENT) substep_unit += (uint64_t)npools;
+            if (P.off_g_contrast_table != MOV_ABSENT) substep_unit += 4ull;
+        }
+        if (P.motion_flags & BLOCH_MOT_VASCULAR) substep_unit += 6ull;
+        if (P.motion_flags & BLOCH_MOT_VELOCITY) substep_unit += 16ull;
+        if (P.motion_flags & BLOCH_MOT_DIFFUSION) substep_unit += 12ull;
+        if (P.motion_flags & BLOCH_MOT_BREATHING) substep_unit += 4ull;
+
+        const double target_slice_s = 0.050;
+        double work_budget = 1.5e8;
+        double gpu_s = 0.0;
+        uint32_t want_final_phys = P.has_final_phys;
+        uint32_t nops_u = (uint32_t)run->nops;
+        uint32_t cur_op = 0u;
+        uint32_t cur_sub = 0u;
         MTLSize tg = MTLSizeMake(MOV_TG_SIZE, 1, 1);
         MTLSize grid_tgs = MTLSizeMake(n_buckets, 1, 1);
-        [enc dispatchThreadgroups:grid_tgs threadsPerThreadgroup:tg];
-        [enc endEncoding];
-        [cmd commit];
-        [cmd waitUntilCompleted];
-        double gpu_s = mov_monotonic_seconds() - t0;
-        if (run->gpu_seconds_out != NULL) *run->gpu_seconds_out = gpu_s;
 
-        if (cmd.status != MTLCommandBufferStatusCompleted) {
-            const char *desc = cmd.error ? cmd.error.localizedDescription.UTF8String : "GPU command buffer failed";
-            mov_set_err(err_buf, err_buf_size, desc);
-            return -4;
+        while (cur_op < nops_u) {
+            uint32_t slice_op0 = cur_op;
+            uint32_t slice_op1 = cur_op;
+            uint32_t slice_sub0 = 0u;
+            uint32_t slice_sub1 = MOV_ABSENT;
+            double slice_work = 0.0;
+
+            MovingMetalOp op0 = d_ops[cur_op];
+            uint32_t op0_subs = 0u;
+            uint64_t op0_per_sub_work = 0ull;
+            if (op0.kind == 0 && op0.dt.x > 0.0f) {
+                float step_cap = (op0.gx.x == 0.0f && op0.gx.y == 0.0f &&
+                                  op0.gy.x == 0.0f && op0.gy.y == 0.0f &&
+                                  op0.gz.x == 0.0f && op0.gz.y == 0.0f)
+                    ? P.idle_max_motion_dt : P.max_motion_dt;
+                op0_subs = 1u;
+                if (P.motion_flags != 0u && op0.dt.x > step_cap * (1.0f + 1e-5f)) {
+                    float c = ceilf(op0.dt.x / step_cap - 1e-5f);
+                    op0_subs = (c > 1.0f) ? (uint32_t)c : 1u;
+                }
+                op0_per_sub_work = n_eff * substep_unit;
+            } else if (op0.kind == 2 && op0.count > 0) {
+                op0_subs = (uint32_t)op0.count;
+                op0_per_sub_work = n_eff * (2ull * substep_unit + (uint64_t)npools);
+            }
+
+            if (cur_sub > 0u ||
+                (op0_subs > 1u && (double)op0_subs * (double)op0_per_sub_work > work_budget)) {
+                uint32_t rem = (op0_subs > cur_sub) ? (op0_subs - cur_sub) : 0u;
+                uint32_t take = (op0_per_sub_work > 0ull)
+                    ? (uint32_t)(work_budget / (double)op0_per_sub_work)
+                    : rem;
+                if (take < 1u) take = 1u;
+                if (take >= rem) {
+                    slice_op1 = cur_op + 1u;
+                    slice_sub0 = cur_sub;
+                    slice_sub1 = op0_subs;
+                    slice_work = (double)rem * (double)op0_per_sub_work;
+                    cur_op++;
+                    cur_sub = 0u;
+                } else {
+                    slice_op1 = cur_op + 1u;
+                    slice_sub0 = cur_sub;
+                    slice_sub1 = cur_sub + take;
+                    slice_work = (double)take * (double)op0_per_sub_work;
+                    cur_sub += take;
+                }
+            } else {
+                while (cur_op < nops_u) {
+                    MovingMetalOp ok = d_ops[cur_op];
+                    double w_op = 0.0;
+                    if (ok.kind == 0) {
+                        if (ok.dt.x > 0.0f) {
+                            float step_cap = (ok.gx.x == 0.0f && ok.gx.y == 0.0f &&
+                                              ok.gy.x == 0.0f && ok.gy.y == 0.0f &&
+                                              ok.gz.x == 0.0f && ok.gz.y == 0.0f)
+                                ? P.idle_max_motion_dt : P.max_motion_dt;
+                            uint32_t ns = 1u;
+                            if (P.motion_flags != 0u && ok.dt.x > step_cap * (1.0f + 1e-5f)) {
+                                float c = ceilf(ok.dt.x / step_cap - 1e-5f);
+                                ns = (c > 1.0f) ? (uint32_t)c : 1u;
+                            }
+                            w_op = (double)ns * (double)(n_eff * substep_unit);
+                        }
+                    } else if (ok.kind == 2) {
+                        uint32_t cnt = (ok.count > 0) ? (uint32_t)ok.count : 0u;
+                        w_op = (double)cnt * (double)(n_eff * (2ull * substep_unit + (uint64_t)npools));
+                    } else if (ok.kind == 6) {
+                        w_op = (double)(n_eff * 2ull * (uint64_t)ncoils * (uint64_t)npools);
+                    } else {
+                        w_op = (double)(n_eff * (uint64_t)npools);
+                    }
+
+                    if (cur_op > slice_op0 && (slice_work + w_op) > work_budget) {
+                        break;
+                    }
+                    slice_work += w_op;
+                    cur_op++;
+                }
+                slice_op1 = cur_op;
+            }
+
+            MovingMetalParams Ps = P;
+            Ps.op_begin = slice_op0;
+            Ps.op_end = slice_op1;
+            Ps.sub_begin = slice_sub0;
+            Ps.sub_end = slice_sub1;
+            Ps.has_final_phys = (cur_op >= nops_u && cur_sub == 0u) ? want_final_phys : 0u;
+
+            @autoreleasepool {
+                double ts0 = mov_monotonic_seconds();
+                id<MTLCommandBuffer> cmd = [g_mov_queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+                [enc setComputePipelineState:pso];
+                [enc setBytes:&Ps length:sizeof(Ps) atIndex:0];
+                [enc setBuffer:b_px offset:0 atIndex:1];
+                [enc setBuffer:b_py offset:0 atIndex:2];
+                [enc setBuffer:b_pz offset:0 atIndex:3];
+                [enc setBuffer:b_mx offset:0 atIndex:4];
+                [enc setBuffer:b_my offset:0 atIndex:5];
+                [enc setBuffer:b_mz offset:0 atIndex:6];
+                [enc setBuffer:b_mc offset:0 atIndex:7];
+                [enc setBuffer:b_comp offset:0 atIndex:8];
+                [enc setBuffer:b_eid offset:0 atIndex:9];
+                [enc setBuffer:b_es offset:0 atIndex:10];
+                [enc setBuffer:b_pscal offset:0 atIndex:11];
+                [enc setBuffer:b_grid offset:0 atIndex:12];
+                [enc setBuffer:b_grid_i32 offset:0 atIndex:13];
+                [enc setBuffer:b_ops offset:0 atIndex:14];
+                [enc setBuffer:b_rfs offset:0 atIndex:15];
+                [enc setBuffer:b_pulse offset:0 atIndex:16];
+                [enc setBuffer:b_vsegs offset:0 atIndex:17];
+                [enc setBuffer:b_vedges offset:0 atIndex:18];
+                [enc setBuffer:b_vnodes offset:0 atIndex:19];
+                [enc setBuffer:b_vout_e offset:0 atIndex:20];
+                [enc setBuffer:b_vout_c offset:0 atIndex:21];
+                [enc setBuffer:b_org_m offset:0 atIndex:22];
+                [enc setBuffer:b_org_p offset:0 atIndex:23];
+                [enc setBuffer:b_org_c offset:0 atIndex:24];
+                [enc setBuffer:b_adcr offset:0 atIndex:25];
+                [enc setBuffer:b_adci offset:0 atIndex:26];
+                [enc setBuffer:b_ckpt_m offset:0 atIndex:27];
+                [enc setBuffer:b_ckpt_pos offset:0 atIndex:28];
+                [enc setBuffer:b_ckpt_comp offset:0 atIndex:29];
+
+                [enc dispatchThreadgroups:grid_tgs threadsPerThreadgroup:tg];
+                [enc endEncoding];
+                [cmd commit];
+                [cmd waitUntilCompleted];
+                double slice_dt = mov_monotonic_seconds() - ts0;
+                gpu_s += slice_dt;
+
+                if (cmd.status != MTLCommandBufferStatusCompleted) {
+                    const char *desc = cmd.error ? cmd.error.localizedDescription.UTF8String : "GPU command buffer failed";
+                    mov_set_err(err_buf, err_buf_size, desc);
+                    return -4;
+                }
+
+                if (slice_dt > 1e-4 && slice_work > 0.0) {
+                    double measured = (slice_work / slice_dt) * target_slice_s;
+                    if (measured < 0.25 * work_budget) measured = 0.25 * work_budget;
+                    if (measured > 2.0 * work_budget) measured = 2.0 * work_budget;
+                    work_budget = 0.5 * work_budget + 0.5 * measured;
+                    if (work_budget < 1.0e7) work_budget = 1.0e7;
+                    if (work_budget > 2.5e9) work_budget = 2.5e9;
+                }
+            }
         }
+        if (run->gpu_seconds_out != NULL) *run->gpu_seconds_out = gpu_s;
 
         /* Unpack final particle state back to host FP64 */
         for (int64_t s = 0; s < N; s++) {

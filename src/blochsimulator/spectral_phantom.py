@@ -376,6 +376,7 @@ class SpectralPhantom:
     affine_ijk_to_xyz_m: Optional[np.ndarray] = None
     t1_maps: Optional[Dict[str, np.ndarray]] = None
     t2_star_maps: Optional[Dict[str, np.ndarray]] = None
+    motion: Optional[object] = None
 
     # Computed fields
     _positions: Optional[np.ndarray] = field(default=None, init=False, repr=False)
@@ -1216,7 +1217,7 @@ class SpectralPhantom:
                 else None
             ),
         )
-        return cls(
+        phantom = cls(
             shape=shape,
             fov=fov,
             species=species,
@@ -1255,6 +1256,8 @@ class SpectralPhantom:
             t1_maps=t1_maps,
             t2_star_maps=t2_star_maps,
         )
+        phantom._restore_motion_from_design()
+        return phantom
 
     def save(self, filename: Union[str, Path]) -> None:
         """Save all spectral maps, peak definitions, and designer metadata."""
@@ -1449,7 +1452,7 @@ class SpectralPhantom:
                 )
         else:
             raise ValueError(f"Unsupported file format: {filename.suffix}")
-        return cls(
+        phantom = cls(
             shape=shape,
             fov=fov,
             species=species,
@@ -1476,6 +1479,27 @@ class SpectralPhantom:
             t1_maps=t1_maps,
             t2_star_maps=t2_star_maps,
         )
+        phantom._restore_motion_from_design()
+        return phantom
+
+    def _restore_motion_from_design(self) -> None:
+        if self.motion is not None or not isinstance(self.metadata, dict):
+            return
+        design_dict = self.metadata.get("phantom_design")
+        if not isinstance(design_dict, dict):
+            return
+        try:
+            from .phantom_design import PhantomDesign
+
+            design = PhantomDesign.from_dict(
+                design_dict,
+                legacy_field_strength_t=self.field_strength,
+                legacy_nucleus=self.nucleus,
+            )
+            if design.has_motion:
+                self.motion = design.rasterize_motion()
+        except Exception:
+            pass
 
     def get_species_properties(self, species_name: str = None) -> Dict[str, np.ndarray]:
         """

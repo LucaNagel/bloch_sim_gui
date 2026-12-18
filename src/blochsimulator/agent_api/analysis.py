@@ -521,7 +521,124 @@ def analyze_dataset(
             report["image"]["snr"] = _round(
                 report["image"]["mean"] / report["snr"]["noise_sigma"], 3
             )
+    _attach_diffusion_or_asl_metrics(ds, layout, frames, mask, phantom, report, plot)
     return report, plot
+
+
+def _attach_diffusion_or_asl_metrics(
+    ds, layout, frames, mask, phantom, report, plot
+) -> None:
+    """Attach quantitative ADC/DTI/IVIM or FAIR ASL analysis when applicable."""
+    from ..sequence.reconstruction import _dataset_definitions
+
+    defs = _dataset_definitions(ds)
+    if not defs or len(frames) < 2:
+        return
+    if "diffusionbvalues" not in defs and "aslimagetypes" not in defs:
+        return
+
+    stack = np.asarray(
+        [
+            layout.array(
+                layout.image_name(), {} if frame is None else {"repetition": frame}
+            )
+            for frame in frames
+        ]
+    )
+    if stack.ndim != 3:
+        return
+
+    def _mean(arr, sel):
+        vals = np.asarray(arr, float)[sel]
+        vals = vals[np.isfinite(vals)]
+        return _round(float(np.mean(vals)), 4) if vals.size else None
+
+    if "diffusionbvalues" in defs:
+        from ..sequence.diffusion_epi import (
+            diffusion_schedule_from_definitions,
+            fit_adc,
+            fit_dti,
+        )
+        from ..ui.diffusion_perfusion_analysis import fit_ivim
+
+        b_values, directions = diffusion_schedule_from_definitions(defs)
+        if stack.shape[0] != b_values.size:
+            return
+        unique_b = np.unique(np.round(b_values, 3))
+        if unique_b.size < 2:
+            return
+        zero_b = np.isclose(b_values, b_values.min())
+        s0 = np.abs(stack[zero_b]).mean(axis=0)
+        sig_mask = s0 > 0.1 * float(np.max(s0)) if s0.size else np.zeros_like(s0, bool)
+        adc, _ = fit_adc(stack, b_values, mask=sig_mask)
+        diff_report: Dict[str, Any] = {
+            "b_values_s_per_mm2": [float(v) for v in unique_b],
+            "roi_adc_e3_mm2_s": _mean(adc * 1e3, mask & sig_mask),
+        }
+        plot_maps: Dict[str, Tuple[np.ndarray, str]] = {
+            "ADC (10⁻³ mm²/s)": (adc * 1e3, "viridis")
+        }
+        dw = b_values > b_values.min()
+        unique_dirs = np.unique(np.round(directions[dw], 6), axis=0)
+        if unique_dirs.shape[0] >= 6:
+            dti = fit_dti(stack, b_values, directions, mask=sig_mask)
+            diff_report["roi_md_e3_mm2_s"] = _mean(
+                dti.mean_diffusivity_mm2_s * 1e3, mask & sig_mask
+            )
+            diff_report["roi_fa"] = _mean(dti.fractional_anisotropy, mask & sig_mask)
+            diff_report["roi_eigenvalues_e3_mm2_s"] = [
+                _mean(dti.eigenvalues_mm2_s[..., i] * 1e3, mask & sig_mask)
+                for i in range(3)
+            ]
+            plot_maps["FA"] = (dti.fractional_anisotropy, "magma")
+        low_b = unique_b[(unique_b > unique_b.min()) & (unique_b < 200.0)]
+        high_b = unique_b[unique_b >= 200.0]
+        if unique_b.size >= 4 and low_b.size >= 1 and high_b.size >= 2:
+            d_ivim, f_ivim, dstar = fit_ivim(stack, b_values, mask=sig_mask)
+            diff_report["roi_ivim_d_e3_mm2_s"] = _mean(d_ivim * 1e3, mask & sig_mask)
+            diff_report["roi_ivim_f_percent"] = _mean(f_ivim * 100.0, mask & sig_mask)
+            diff_report["roi_ivim_dstar_e3_mm2_s"] = _mean(dstar * 1e3, mask & sig_mask)
+        report["diffusion"] = diff_report
+        plot["parametric_maps"] = plot_maps
+        return
+
+    if "aslimagetypes" in defs:
+        from ..sequence.asl import (
+            asl_difference,
+            asl_image_types_from_definitions,
+            fair_perfusion_ml_100g_min,
+        )
+
+        types = asl_image_types_from_definitions(defs)
+        if stack.shape[0] != len(types):
+            return
+        diff = asl_difference(stack, types)
+        ti_s = float(defs.get("inversiontime", np.nan))
+        asl_report: Dict[str, Any] = {
+            "inversion_time_s": ti_s if np.isfinite(ti_s) else None,
+            "roi_delta_m": _mean(diff.delta_m, mask),
+        }
+        plot_maps = {"ΔM": (diff.delta_m, "viridis")}
+        if diff.relative is not None:
+            m0 = np.abs(diff.m0)
+            sig_mask = (
+                m0 > 0.1 * float(np.max(m0)) if m0.size else np.zeros_like(m0, bool)
+            )
+            rel = np.where(sig_mask, diff.relative, np.nan)
+            asl_report["roi_delta_m_over_m0_percent"] = _mean(
+                rel * 100.0, mask & sig_mask
+            )
+            plot_maps = {"ΔM/M0 (%)": (rel * 100.0, "viridis")}
+            if np.isfinite(ti_s):
+                perf = np.where(
+                    sig_mask,
+                    fair_perfusion_ml_100g_min(rel, inversion_time_s=ti_s),
+                    np.nan,
+                )
+                asl_report["roi_perfusion_ml_100g_min"] = _mean(perf, mask & sig_mask)
+                plot_maps["Perfusion (ml/100g/min)"] = (perf, "magma")
+        report["asl"] = asl_report
+        plot["parametric_maps"] = plot_maps
 
 
 def _snr_estimate(layout, phantom, mask, mean_image) -> Dict[str, Any]:
@@ -632,6 +749,26 @@ def render_analysis_png(report, plot, title: str = "") -> bytes:
     plt = _pyplot()
     reference = np.asarray(plot.get("reference"), float)
     mask = np.asarray(plot["mask"])
+    parametric = plot.get("parametric_maps") or {}
+    if parametric:
+        names = list(parametric)
+        fig, axes = plt.subplots(
+            1, len(names), figsize=(4.8 * len(names), 4.2), squeeze=False
+        )
+        for ax, map_name in zip(axes[0], names):
+            arr, cmap = parametric[map_name]
+            im = ax.imshow(arr, cmap=cmap, origin="lower", interpolation="nearest")
+            if mask.any() and not mask.all() and mask.shape == arr.shape:
+                ax.contour(
+                    mask.astype(float), levels=[0.5], colors=ROI_COLOUR, linewidths=1.2
+                )
+            ax.set_title(map_name, fontsize=9)
+            ax.set_xticks([])
+            ax.set_yticks([])
+            fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+        fig.suptitle(title, fontsize=10)
+        fig.tight_layout()
+        return _png(fig)
     if reference.size <= 1:
         fig, ax_plot = plt.subplots(1, 1, figsize=(6.5, 4.2))
         ax_image = None

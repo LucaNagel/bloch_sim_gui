@@ -26,7 +26,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from ..motion import ParticleSnapshot
+from ..motion import ParticleSnapshot, coerce_motion
 from ..units import NUCLEUS_GAMMA_HZ_PER_T, hz_to_ppm, ppm_to_hz
 from .particle_viewer import ParticleSnapshotViewerWidget
 from .widgets import compact_image_histogram
@@ -83,6 +83,97 @@ class _SliceScrollViewBox(pg.ViewBox):
                 event.accept()
                 return
         super().wheelEvent(event, axis=axis)
+
+
+def phantom_motion_property_maps(phantom):
+    """Return ordered list of ``(label, array, unit)`` for motion/DCE maps."""
+    if phantom is None:
+        return []
+    shape = tuple(int(v) for v in phantom.shape)
+    maps = []
+    comp = coerce_motion(getattr(phantom, "motion", None))
+    if comp is not None and comp.diffusion is not None:
+        diff = comp.diffusion
+        if diff.is_spatial_tensor:
+            voigt = np.asarray(diff.diffusion_tensor_m2_s, dtype=float)
+            md = (voigt[..., 0] + voigt[..., 1] + voigt[..., 2]) / 3.0 * 1e9
+            maps.append(("ADC / MD", md.reshape(shape), "×10⁻³ mm²/s"))
+            mat = np.zeros((*voigt.shape[:-1], 3, 3), dtype=float)
+            mat[..., 0, 0] = voigt[..., 0]
+            mat[..., 1, 1] = voigt[..., 1]
+            mat[..., 2, 2] = voigt[..., 2]
+            mat[..., 0, 1] = mat[..., 1, 0] = voigt[..., 3]
+            mat[..., 0, 2] = mat[..., 2, 0] = voigt[..., 4]
+            mat[..., 1, 2] = mat[..., 2, 1] = voigt[..., 5]
+            eig = np.linalg.eigvalsh(mat)
+            mean_e = np.mean(eig, axis=-1, keepdims=True)
+            norm = np.linalg.norm(eig, axis=-1)
+            fa = np.where(
+                norm > 1e-18,
+                np.sqrt(1.5)
+                * np.linalg.norm(eig - mean_e, axis=-1)
+                / np.maximum(norm, 1e-18),
+                0.0,
+            )
+            maps.append(("Fractional anisotropy (FA)", fa.reshape(shape), ""))
+        elif diff.is_spatial:
+            adc = np.asarray(diff.diffusivity_m2_s, dtype=float).reshape(shape) * 1e9
+            maps.append(("ADC / MD", adc, "×10⁻³ mm²/s"))
+        elif diff.scalar_diffusivity > 0.0:
+            adc = np.full(shape, diff.scalar_diffusivity * 1e9, dtype=float)
+            maps.append(("ADC / MD", adc, "×10⁻³ mm²/s"))
+        if diff.has_ivim:
+            if isinstance(diff.perfusion_fraction, np.ndarray):
+                ivim = (
+                    np.asarray(diff.perfusion_fraction, dtype=float).reshape(shape)
+                    * 100.0
+                )
+            else:
+                ivim = np.full(
+                    shape, float(diff.perfusion_fraction) * 100.0, dtype=float
+                )
+            maps.append(("IVIM fraction f", ivim, "%"))
+        if diff.restricted_mask is not None:
+            bar = np.asarray(diff.restricted_mask, dtype=float).reshape(shape)
+            maps.append(("Compartment barriers", bar, "id"))
+    if (
+        comp is not None
+        and comp.velocity is not None
+        and comp.velocity.has_nonzero_motion
+    ):
+        vel = comp.velocity
+        if vel.velocity_map_m_s is not None:
+            vmap = (
+                np.asarray(vel.velocity_map_m_s, dtype=float).reshape((*shape, 3))
+                * 1000.0
+            )
+            vmag = np.linalg.norm(vmap, axis=-1)
+            maps.append(("Velocity |v|", vmag, "mm/s"))
+            maps.append(("Velocity vz", vmap[..., 2], "mm/s"))
+        elif vel.constant_velocity_m_s is not None:
+            speed = float(np.linalg.norm(vel.constant_velocity_m_s)) * 1000.0
+            maps.append(("Velocity |v|", np.full(shape, speed, dtype=float), "mm/s"))
+        if vel.hybrid_blood is not None:
+            hb = vel.hybrid_blood
+            if isinstance(hb.blood_volume_fraction, np.ndarray):
+                frac = (
+                    np.asarray(hb.blood_volume_fraction, dtype=float).reshape(shape)
+                    * 100.0
+                )
+            else:
+                frac = np.full(
+                    shape, float(hb.blood_volume_fraction) * 100.0, dtype=float
+                )
+            maps.append(("Fluid fraction φ", frac, "%"))
+    cr = getattr(phantom, "contrast_relaxation", None)
+    if cr is not None:
+        peak_dr1 = np.max(np.asarray(cr.delta_r1_s_inv, dtype=float), axis=0)
+        cmap = np.asarray(cr.compartment_map, dtype=np.int32).reshape(shape)
+        out = np.zeros(shape, dtype=float)
+        inside = cmap >= 0
+        out[inside] = peak_dr1[cmap[inside]]
+        maps.append(("DCE peak ΔR1", out, "s⁻¹"))
+    return maps
 
 
 def anatomy_label_lookup_table(phantom):
@@ -735,11 +826,25 @@ class PhantomInspectorWidget(QWidget):
             getattr(phantom, "config", None), "breathing_enabled", False
         ):
             self.map_combo.addItem("Breathing amplitude")
+        self._motion_maps = {
+            label: (arr, unit)
+            for label, arr, unit in phantom_motion_property_maps(phantom)
+        }
+        for label in self._motion_maps:
+            self.map_combo.addItem(label)
         anatomy_index = self.map_combo.findText("Anatomy labels")
         if anatomy_index >= 0:
             # Anatomical phantoms open on their tissue labels, the contrast
             # that identifies the organs.
             self.map_combo.setCurrentIndex(anatomy_index)
+        elif "ADC / MD" in self._motion_maps:
+            self.map_combo.setCurrentText("ADC / MD")
+        elif "Fluid fraction φ" in self._motion_maps:
+            self.map_combo.setCurrentText("Fluid fraction φ")
+        elif "Velocity |v|" in self._motion_maps:
+            self.map_combo.setCurrentText("Velocity |v|")
+        elif "DCE peak ΔR1" in self._motion_maps:
+            self.map_combo.setCurrentText("DCE peak ΔR1")
         self.map_combo.blockSignals(False)
         self._map_changed()
         # Updating the volume normally emits an index change, but an already
@@ -858,6 +963,8 @@ class PhantomInspectorWidget(QWidget):
             data = self.phantom.injected_concentration_map(
                 self.phantom.preview_bolus_time_s
             )
+        elif choice in getattr(self, "_motion_maps", {}):
+            data, unit = self._motion_maps[choice]
             unit = "mM"
         elif choice == "Breathing amplitude":
             quarter_period = 0.25 / self.phantom.config.breathing_rate_hz

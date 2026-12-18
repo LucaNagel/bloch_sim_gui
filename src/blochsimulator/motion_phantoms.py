@@ -103,7 +103,7 @@ def make_diffusion_phantom(
     background_t2_s: float = 0.35,
     vial_adc_mm2_s: Sequence[float] = DEFAULT_VIAL_ADC_MM2_S,
     vial_t1_s: float = 1.0,
-    vial_t2_s: Sequence[float] = DEFAULT_VIAL_T2_S,
+    vial_t2_s: Sequence[float] | None = None,
     vial_diameter_m: float = 0.028,
     vial_ring_radius_m: float = 0.04,
     anisotropic_eigenvalues_mm2_s: Sequence[float] | None = (1.7e-3, 0.3e-3, 0.3e-3),
@@ -126,7 +126,13 @@ def make_diffusion_phantom(
     if len(shape) != 2 or len(fov) != 2:
         raise ValueError("the diffusion phantom is 2D: shape and fov_m need two values")
     vial_adc = tuple(float(v) for v in vial_adc_mm2_s)
-    vial_t2 = np.broadcast_to(np.asarray(vial_t2_s, dtype=float), (len(vial_adc),))
+    if vial_t2_s is None:
+        if len(vial_adc) == len(DEFAULT_VIAL_T2_S):
+            vial_t2 = np.asarray(DEFAULT_VIAL_T2_S, dtype=float)
+        else:
+            vial_t2 = np.linspace(0.10, 0.30, max(1, len(vial_adc)), dtype=float)
+    else:
+        vial_t2 = np.broadcast_to(np.asarray(vial_t2_s, dtype=float), (len(vial_adc),))
     x, y = _grid(shape, fov)
     radius = np.hypot(x, y)
 
@@ -375,3 +381,465 @@ def expected_fair_delta_m(
         * fill
         * np.exp(-float(inversion_time_s) / float(fluid_t1_s))
     )
+
+
+# ---------------------------------------------------------------------------
+# Editable PhantomDesign templates (Diffusion / DTI, ASL Perfusion, 1H DCE, IVIM)
+# ---------------------------------------------------------------------------
+
+
+def _water_peak(t1_s: float, t2_s: float, amplitude: float = 1.0):
+    from .phantom_design import SpectralPeakDefinition
+
+    return [
+        SpectralPeakDefinition(
+            name="Water",
+            amplitude=float(amplitude),
+            frequency_ppm=0.0,
+            t1_s=float(t1_s),
+            t2_star_s=float(t2_s),
+        )
+    ]
+
+
+def make_diffusion_phantom_design(
+    *,
+    shape: Sequence[int] = (48, 48, 1),
+    fov_m: Sequence[float] = (0.15, 0.15, 0.02),
+    field_strength_t: float = 3.0,
+    cylinder_diameter_m: float = 0.13,
+    background_adc_mm2_s: float = 2.0e-3,
+    background_t1_s: float = 1.0,
+    background_t2_s: float = 0.35,
+    vial_adc_mm2_s: Sequence[float] = DEFAULT_VIAL_ADC_MM2_S,
+    vial_t1_s: float = 1.0,
+    vial_t2_s: Sequence[float] | None = None,
+    vial_diameter_m: float = 0.028,
+    vial_ring_radius_m: float = 0.04,
+    anisotropic_eigenvalues_mm2_s: Sequence[float] | None = (1.7e-3, 0.3e-3, 0.3e-3),
+    anisotropic_direction: Sequence[float] = (1.0, 0.0, 0.0),
+    anisotropic_t2_s: float = 0.12,
+    restricted_vials: bool = False,
+):
+    """Build an editable :class:`PhantomDesign` of the ADC/DTI vial phantom."""
+    from .phantom_design import (
+        PhantomDesign,
+        ShapeDefinition,
+        ShapeDiffusionDefinition,
+    )
+
+    shape3 = tuple(int(v) for v in shape)
+    fov3 = tuple(float(v) for v in fov_m)
+    if len(shape3) != 3 or len(fov3) != 3:
+        raise ValueError("shape and fov_m must have three entries (x, y, z)")
+    vial_adc = tuple(float(v) for v in vial_adc_mm2_s)
+    if vial_t2_s is None:
+        if len(vial_adc) == len(DEFAULT_VIAL_T2_S):
+            vial_t2 = np.asarray(DEFAULT_VIAL_T2_S, dtype=float)
+        else:
+            vial_t2 = np.linspace(0.10, 0.30, max(1, len(vial_adc)), dtype=float)
+    else:
+        vial_t2 = np.broadcast_to(np.asarray(vial_t2_s, dtype=float), (len(vial_adc),))
+
+    shapes = [
+        ShapeDefinition(
+            name="Water bath",
+            kind="cylinder",
+            center=(0.5, 0.5, 0.5),
+            size=(
+                cylinder_diameter_m / fov3[0],
+                cylinder_diameter_m / fov3[1],
+                1.0,
+            ),
+            t1_s=float(background_t1_s),
+            peaks=_water_peak(background_t1_s, background_t2_s),
+            replace_underlying=False,
+            diffusion=ShapeDiffusionDefinition(
+                mode="isotropic",
+                adc_mm2_s=float(background_adc_mm2_s),
+                restricted_compartment=bool(restricted_vials),
+            ),
+        )
+    ]
+    for index, (adc, t2_val) in enumerate(zip(vial_adc, vial_t2)):
+        angle = 2.0 * np.pi * index / len(vial_adc)
+        cx = 0.5 + (vial_ring_radius_m * np.cos(angle)) / fov3[0]
+        cy = 0.5 + (vial_ring_radius_m * np.sin(angle)) / fov3[1]
+        shapes.append(
+            ShapeDefinition(
+                name=f"Vial {index + 1} ({adc * 1e3:.1f}e-3)",
+                kind="cylinder",
+                center=(float(cx), float(cy), 0.5),
+                size=(
+                    vial_diameter_m / fov3[0],
+                    vial_diameter_m / fov3[1],
+                    1.0,
+                ),
+                t1_s=float(vial_t1_s),
+                peaks=_water_peak(vial_t1_s, float(t2_val)),
+                replace_underlying=True,
+                diffusion=ShapeDiffusionDefinition(
+                    mode="isotropic",
+                    adc_mm2_s=float(adc),
+                    restricted_compartment=bool(restricted_vials),
+                ),
+            )
+        )
+    if anisotropic_eigenvalues_mm2_s is not None:
+        eig = tuple(float(v) for v in anisotropic_eigenvalues_mm2_s)
+        direction = tuple(float(v) for v in anisotropic_direction)
+        shapes.append(
+            ShapeDefinition(
+                name="Anisotropic fibre vial",
+                kind="cylinder",
+                center=(0.5, 0.5, 0.5),
+                size=(
+                    vial_diameter_m / fov3[0],
+                    vial_diameter_m / fov3[1],
+                    1.0,
+                ),
+                t1_s=float(vial_t1_s),
+                peaks=_water_peak(vial_t1_s, float(anisotropic_t2_s)),
+                replace_underlying=True,
+                diffusion=ShapeDiffusionDefinition(
+                    mode="anisotropic",
+                    eigenvalues_mm2_s=eig,
+                    principal_axis=direction,
+                    axis_follows_shape_rotation=True,
+                    restricted_compartment=bool(restricted_vials),
+                ),
+            )
+        )
+    return PhantomDesign(
+        name="Diffusion ADC/DTI Vial Phantom",
+        shape=shape3,
+        fov_m=fov3,
+        field_strength_t=float(field_strength_t),
+        nucleus="H1",
+        spectral_reference_ppm=4.7,
+        spectral_window_center_ppm=4.7,
+        spectral_bandwidth_ppm=5.0,
+        spectral_points=257,
+        supersampling_enabled=False,
+        shapes=shapes,
+        temperature_k=293.15,
+    )
+
+
+def make_perfusion_flow_phantom_design(
+    *,
+    shape: Sequence[int] = (32, 32, 20),
+    fov_m: Sequence[float] = (0.08, 0.08, 0.06),
+    field_strength_t: float = 3.0,
+    chamber_radius_m: float = 0.024,
+    sector_fluid_fractions: Sequence[float] = DEFAULT_SECTOR_FLUID_FRACTIONS,
+    pore_velocity_m_s: float = 6e-3,
+    return_tube_center_m: Sequence[float] = (0.033, 0.0),
+    return_tube_radius_m: float = 0.004,
+    gel_t1_s: float = 1.4,
+    gel_t2_s: float = 0.09,
+    fluid_t1_s: float = 1.65,
+    fluid_t2_s: float = 0.15,
+):
+    """Build an editable :class:`PhantomDesign` of the circulating ASL flow phantom."""
+    from .phantom_design import (
+        PhantomDesign,
+        ShapeDefinition,
+        ShapeFlowDefinition,
+    )
+
+    shape3 = tuple(int(v) for v in shape)
+    fov3 = tuple(float(v) for v in fov_m)
+    fractions = tuple(float(v) for v in sector_fluid_fractions)
+    if len(fractions) != 4:
+        raise ValueError("sector_fluid_fractions needs four values")
+
+    chamber_diam = 2.0 * float(chamber_radius_m)
+    mean_fraction = float(np.mean(fractions))
+    chamber_area = np.pi * float(chamber_radius_m) ** 2
+    tube_area = np.pi * float(return_tube_radius_m) ** 2
+    tube_velocity = mean_fraction * chamber_area * float(pore_velocity_m_s) / tube_area
+
+    shapes = []
+    for index, frac in enumerate(fractions):
+        start_deg = float(index * 90.0)
+        end_deg = float((index + 1) * 90.0)
+        shapes.append(
+            ShapeDefinition(
+                name=f"Sector {index + 1} ({int(round(frac * 100))}% fluid)",
+                kind="cylinder",
+                center=(0.5, 0.5, 0.5),
+                size=(chamber_diam / fov3[0], chamber_diam / fov3[1], 1.0),
+                t1_s=float(gel_t1_s),
+                peaks=_water_peak(gel_t1_s, gel_t2_s),
+                replace_underlying=True,
+                sector_angle_deg=(start_deg, end_deg),
+                flow=ShapeFlowDefinition(
+                    mode="plug_local_axis",
+                    axial_speed_m_s=float(pore_velocity_m_s),
+                    fluid_fraction=float(frac),
+                ),
+            )
+        )
+    tx, ty = (float(v) for v in return_tube_center_m)
+    tube_diam = 2.0 * float(return_tube_radius_m)
+    shapes.append(
+        ShapeDefinition(
+            name="Return tube",
+            kind="cylinder",
+            center=(0.5 + tx / fov3[0], 0.5 + ty / fov3[1], 0.5),
+            size=(tube_diam / fov3[0], tube_diam / fov3[1], 1.0),
+            t1_s=float(fluid_t1_s),
+            peaks=_water_peak(fluid_t1_s, fluid_t2_s),
+            replace_underlying=True,
+            flow=ShapeFlowDefinition(
+                mode="plug_local_axis",
+                axial_speed_m_s=-float(tube_velocity),
+                fluid_fraction=1.0,
+            ),
+        )
+    )
+    return PhantomDesign(
+        name="Circulating Perfusion Phantom (ASL)",
+        shape=shape3,
+        fov_m=fov3,
+        field_strength_t=float(field_strength_t),
+        nucleus="H1",
+        spectral_reference_ppm=4.7,
+        spectral_window_center_ppm=4.7,
+        spectral_bandwidth_ppm=5.0,
+        spectral_points=257,
+        supersampling_enabled=False,
+        shapes=shapes,
+        flow_boundary_mode="periodic",
+        flow_fluid_t1_s=float(fluid_t1_s),
+        flow_fluid_t2_s=float(fluid_t2_s),
+        temperature_k=293.15,
+    )
+
+
+def make_dce_perfusion_phantom_design(
+    *,
+    shape: Sequence[int] = (32, 32, 8),
+    fov_m: Sequence[float] = (0.12, 0.12, 0.04),
+    field_strength_t: float = 3.0,
+    dce_agent: str = "gd_dota",
+    bolus_arrival_s: float = 8.0,
+    bolus_duration_s: float = 14.0,
+    peak_conc_mm: float = 4.0,
+    duration_s: float = 120.0,
+):
+    """Build an editable 1H-DCE perfusion phantom (non-mouse, Extended Tofts)."""
+    from .phantom_design import (
+        PhantomDesign,
+        ShapeDceDefinition,
+        ShapeDefinition,
+    )
+
+    shape3 = tuple(int(v) for v in shape)
+    fov3 = tuple(float(v) for v in fov_m)
+    shapes = [
+        ShapeDefinition(
+            name="Background tissue",
+            kind="cylinder",
+            center=(0.5, 0.5, 0.5),
+            size=(0.82, 0.82, 0.90),
+            t1_s=1.20,
+            peaks=_water_peak(1.20, 0.060),
+            replace_underlying=False,
+            dce=ShapeDceDefinition(mode="tofts", ktrans_min_inv=0.05, ve=0.12, vp=0.01),
+        ),
+        ShapeDefinition(
+            name="Arterial vessel (AIF)",
+            kind="cylinder",
+            center=(0.50, 0.72, 0.5),
+            size=(0.14, 0.14, 0.90),
+            t1_s=1.65,
+            peaks=_water_peak(1.65, 0.150),
+            replace_underlying=True,
+            dce=ShapeDceDefinition(mode="aif", arrival_delay_s=0.0),
+        ),
+        ShapeDefinition(
+            name="Low perfusion (Ktrans 0.15)",
+            kind="cylinder",
+            center=(0.32, 0.42, 0.5),
+            size=(0.20, 0.20, 0.90),
+            t1_s=1.35,
+            peaks=_water_peak(1.35, 0.080),
+            replace_underlying=True,
+            dce=ShapeDceDefinition(
+                mode="tofts", ktrans_min_inv=0.15, ve=0.20, vp=0.02, arrival_delay_s=2.0
+            ),
+        ),
+        ShapeDefinition(
+            name="High perfusion (Ktrans 0.60)",
+            kind="cylinder",
+            center=(0.68, 0.42, 0.5),
+            size=(0.20, 0.20, 0.90),
+            t1_s=1.45,
+            peaks=_water_peak(1.45, 0.090),
+            replace_underlying=True,
+            dce=ShapeDceDefinition(
+                mode="tofts", ktrans_min_inv=0.60, ve=0.30, vp=0.06, arrival_delay_s=1.5
+            ),
+        ),
+        ShapeDefinition(
+            name="Static reference",
+            kind="cylinder",
+            center=(0.50, 0.25, 0.5),
+            size=(0.16, 0.16, 0.90),
+            t1_s=1.00,
+            peaks=_water_peak(1.00, 0.080),
+            replace_underlying=True,
+            dce=ShapeDceDefinition(mode="none"),
+        ),
+    ]
+    return PhantomDesign(
+        name="1H DCE Perfusion Phantom (Tofts)",
+        shape=shape3,
+        fov_m=fov3,
+        field_strength_t=float(field_strength_t),
+        nucleus="H1",
+        spectral_reference_ppm=4.7,
+        spectral_window_center_ppm=4.7,
+        spectral_bandwidth_ppm=5.0,
+        spectral_points=257,
+        supersampling_enabled=False,
+        shapes=shapes,
+        dce_enabled=True,
+        dce_agent=str(dce_agent),
+        dce_bolus_arrival_s=float(bolus_arrival_s),
+        dce_bolus_duration_s=float(bolus_duration_s),
+        dce_peak_conc_mm=float(peak_conc_mm),
+        dce_duration_s=float(duration_s),
+        dce_step_s=0.5,
+        temperature_k=310.15,
+    )
+
+
+def make_ivim_barrier_phantom_design(
+    *,
+    shape: Sequence[int] = (32, 32, 1),
+    fov_m: Sequence[float] = (0.14, 0.14, 0.02),
+    field_strength_t: float = 3.0,
+):
+    """Build an editable IVIM + semi-permeable barrier diffusion phantom."""
+    from .phantom_design import (
+        PhantomDesign,
+        ShapeDefinition,
+        ShapeDiffusionDefinition,
+    )
+
+    shape3 = tuple(int(v) for v in shape)
+    fov3 = tuple(float(v) for v in fov_m)
+    shapes = [
+        ShapeDefinition(
+            name="Water bath",
+            kind="cylinder",
+            center=(0.5, 0.5, 0.5),
+            size=(0.86, 0.86, 1.0),
+            t1_s=1.2,
+            peaks=_water_peak(1.2, 0.25),
+            replace_underlying=False,
+            diffusion=ShapeDiffusionDefinition(mode="isotropic", adc_mm2_s=2.0e-3),
+        ),
+        ShapeDefinition(
+            name="Tissue (no IVIM)",
+            kind="cylinder",
+            center=(0.30, 0.50, 0.5),
+            size=(0.24, 0.24, 1.0),
+            t1_s=1.0,
+            peaks=_water_peak(1.0, 0.10),
+            replace_underlying=True,
+            diffusion=ShapeDiffusionDefinition(
+                mode="isotropic",
+                adc_mm2_s=0.8e-3,
+                ivim_fraction=0.0,
+                restricted_compartment=True,
+            ),
+        ),
+        ShapeDefinition(
+            name="Perfused IVIM (f=15%)",
+            kind="cylinder",
+            center=(0.50, 0.68, 0.5),
+            size=(0.24, 0.24, 1.0),
+            t1_s=1.0,
+            peaks=_water_peak(1.0, 0.10),
+            replace_underlying=True,
+            diffusion=ShapeDiffusionDefinition(
+                mode="isotropic",
+                adc_mm2_s=0.8e-3,
+                ivim_fraction=0.15,
+                ivim_pseudo_adc_mm2_s=15.0e-3,
+                restricted_compartment=True,
+            ),
+        ),
+        ShapeDefinition(
+            name="High IVIM (f=30%)",
+            kind="cylinder",
+            center=(0.70, 0.50, 0.5),
+            size=(0.24, 0.24, 1.0),
+            t1_s=1.0,
+            peaks=_water_peak(1.0, 0.10),
+            replace_underlying=True,
+            diffusion=ShapeDiffusionDefinition(
+                mode="isotropic",
+                adc_mm2_s=0.8e-3,
+                ivim_fraction=0.30,
+                ivim_pseudo_adc_mm2_s=20.0e-3,
+                restricted_compartment=True,
+            ),
+        ),
+    ]
+    return PhantomDesign(
+        name="IVIM & Restricted Diffusion Phantom",
+        shape=shape3,
+        fov_m=fov3,
+        field_strength_t=float(field_strength_t),
+        nucleus="H1",
+        spectral_reference_ppm=4.7,
+        spectral_window_center_ppm=4.7,
+        spectral_bandwidth_ppm=5.0,
+        spectral_points=257,
+        supersampling_enabled=False,
+        shapes=shapes,
+        barrier_transmission_prob=0.0,
+        temperature_k=310.15,
+    )
+
+
+PHANTOM_DESIGN_TEMPLATES = (
+    (
+        "diffusion_dti_vials",
+        "Diffusion ADC / DTI Vials",
+        "Water cylinder with 6 isotropic ADC vials (0.3–1.8e-3 mm²/s) and an anisotropic FA=0.8 fibre vial.",
+        make_diffusion_phantom_design,
+    ),
+    (
+        "perfusion_asl_chamber",
+        "Circulating Perfusion Phantom (ASL)",
+        "4-sector porous gel chamber (3–12% fluid fraction) with upward pore flow and flux-conserving return tube.",
+        make_perfusion_flow_phantom_design,
+    ),
+    (
+        "perfusion_dce_tofts",
+        "1H DCE Perfusion Phantom (Tofts)",
+        "Non-mouse 1H DCE phantom with arterial input vessel (AIF) and Extended Tofts compartments.",
+        make_dce_perfusion_phantom_design,
+    ),
+    (
+        "diffusion_ivim_barriers",
+        "IVIM & Restricted Barriers Phantom",
+        "Water bath with restricted compartments and graded IVIM pseudo-diffusion fractions (0%, 15%, 30%).",
+        make_ivim_barrier_phantom_design,
+    ),
+)
+
+
+def make_phantom_design_template(key: str, **kwargs):
+    """Instantiate a built-in editable :class:`PhantomDesign` template by key."""
+    for tpl_key, _, _, builder in PHANTOM_DESIGN_TEMPLATES:
+        if tpl_key == key:
+            return builder(**kwargs)
+    known = ", ".join(k for k, _, _, _ in PHANTOM_DESIGN_TEMPLATES)
+    raise KeyError(f"unknown phantom design template {key!r}; expected one of {known}")

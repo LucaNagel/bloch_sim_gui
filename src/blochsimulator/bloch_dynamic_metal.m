@@ -2951,13 +2951,10 @@ int dsm_metal_session_run_chunk(
         uint32_t *sw_ptr = (uint32_t *)[borrow_buf(s->buf_stepwise) contents];
         *sw_ptr = 0;
 
-        /* 8. Encode command buffer */
-        uint64_t t0 = mach_absolute_time();
-        id<MTLCommandBuffer> cmd = [g_dyn_queue commandBuffer];
+        /* 8. Encode & submit bounded command buffers (~50 ms target per CB so
+         * macOS WindowServer / IOKitWaitQuiet always preempt cleanly). */
         if (adc_bytes > 0) {
-            id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
-            [blit fillBuffer:b_adc range:NSMakeRange(0, adc_bytes) value:0];
-            [blit endEncoding];
+            memset([b_adc contents], 0, adc_bytes);
         }
 
         BuildPropParams bp_base;
@@ -2973,34 +2970,23 @@ int dsm_metal_session_run_chunk(
 
         int full_groups_fit = (n_groups <= max_groups_pass);
         id<MTLBuffer> b_groups_full = nil;
+        id<MTLBuffer> b_grelax_full = nil;
         if (full_groups_fit) {
-            /* Fast path: upload all groups once and dispatch dynamic_fill_groups once! */
             b_groups_full = make_shared_buf(sizeof(MetalGroupHeader) * (size_t)n_groups);
             memcpy([b_groups_full contents], all_gh, sizeof(MetalGroupHeader) * (size_t)n_groups);
-            id<MTLBuffer> b_grelax_full = make_shared_buf(sizeof(MetalRelaxRow) * (size_t)n_groups * stride_r);
+            b_grelax_full = make_shared_buf(sizeof(MetalRelaxRow) * (size_t)n_groups * stride_r);
             memcpy([b_grelax_full contents], all_gr, sizeof(MetalRelaxRow) * (size_t)n_groups * stride_r);
-
-            DynMetalParams p_fill = s->base_params;
-            p_fill.n_groups_pass = (uint32_t)n_groups;
-            id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-            [enc setComputePipelineState:pso_fill];
-            [enc setBytes:&p_fill length:sizeof(p_fill) atIndex:0];
-            [enc setBuffer:borrow_buf(s->buf_fs_all) offset:0 atIndex:2];
-            [enc setBuffer:s->buf_conversion ? borrow_buf(s->buf_conversion) : borrow_buf(s->buf_dummy) offset:0 atIndex:3];
-            [enc setBuffer:s->buf_spin_scalars ? borrow_buf(s->buf_spin_scalars) : borrow_buf(s->buf_dummy) offset:0 atIndex:4];
-            [enc setBuffer:s->buf_spin_ints ? borrow_buf(s->buf_spin_ints) : borrow_buf(s->buf_dummy) offset:0 atIndex:5];
-            [enc setBuffer:b_groups_full offset:0 atIndex:14];
-            [enc setBuffer:b_grelax_full offset:0 atIndex:15];
-            [enc setBuffer:b_relax_tbl offset:0 atIndex:22];
-            [enc setBuffer:b_gcoeffs offset:0 atIndex:24];
-            [enc dispatchThreads:MTLSizeMake((NSUInteger)N, (NSUInteger)n_groups, 1)
-           threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
-            [enc endEncoding];
         }
+
+        int64_t spin_pool = (N > 0 ? N : 1) * (int64_t)(np > 0 ? np : 1);
+        int32_t max_cb_intervals = (int32_t)(200000000LL / spin_pool);
+        if (max_cb_intervals < 64) max_cb_intervals = 64;
 
         uint8_t used_entry[64];
         int32_t sub_i0 = 0;
         int32_t sub_seg0 = 0;
+        int filled_full_groups = 0;
+        double dt_s = 0.0;
 
         while (sub_i0 < n_intervals) {
             memset(used_entry, 0, sizeof(used_entry));
@@ -3019,6 +3005,67 @@ int dsm_metal_session_run_chunk(
                 sub_seg1++;
             }
 
+            /* Bound intervals per MTLCommandBuffer without cutting RF segments
+             * or 4x-batched ADC readout runs (ip[i].pad0). */
+            {
+                int32_t i_walk = sub_i0;
+                int32_t seg_walk = sub_seg0;
+                int32_t work_ivs = 0;
+                while (i_walk < sub_i1) {
+                    int32_t next_i = i_walk + 1;
+                    int32_t next_seg = seg_walk;
+                    int32_t step_cost = 1;
+                    if (seg_walk < sub_seg1 && c->segment_first[seg_walk] == i_walk) {
+                        next_i = c->segment_end[seg_walk];
+                        int32_t seg_len = next_i - i_walk;
+                        /* Cached propagator build costs ~6 cols * seg_len; apply costs ~4,
+                         * unless spatial sources/washout fall back to stepwise. */
+                        if (c->segment_basis[seg_walk] >= 0) {
+                            step_cost = seg_len * 4;
+                        } else if (s->spatial_sources || s->has_washout_gains) {
+                            step_cost = seg_len;
+                        } else {
+                            step_cost = 8;
+                        }
+                        next_seg++;
+                    } else if (ip[i_walk].pad0 > 1u && i_walk + (int32_t)ip[i_walk].pad0 <= sub_i1) {
+                        next_i = i_walk + (int32_t)ip[i_walk].pad0;
+                        step_cost = (int32_t)ip[i_walk].pad0;
+                    }
+                    if (i_walk > sub_i0 && work_ivs + step_cost > max_cb_intervals) {
+                        break;
+                    }
+                    work_ivs += step_cost;
+                    i_walk = next_i;
+                    seg_walk = next_seg;
+                }
+                sub_i1 = i_walk;
+                sub_seg1 = seg_walk;
+            }
+
+            uint64_t t_cb0 = mach_absolute_time();
+            id<MTLCommandBuffer> cmd = [g_dyn_queue commandBuffer];
+
+            if (full_groups_fit && !filled_full_groups) {
+                DynMetalParams p_fill = s->base_params;
+                p_fill.n_groups_pass = (uint32_t)n_groups;
+                id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+                [enc setComputePipelineState:pso_fill];
+                [enc setBytes:&p_fill length:sizeof(p_fill) atIndex:0];
+                [enc setBuffer:borrow_buf(s->buf_fs_all) offset:0 atIndex:2];
+                [enc setBuffer:s->buf_conversion ? borrow_buf(s->buf_conversion) : borrow_buf(s->buf_dummy) offset:0 atIndex:3];
+                [enc setBuffer:s->buf_spin_scalars ? borrow_buf(s->buf_spin_scalars) : borrow_buf(s->buf_dummy) offset:0 atIndex:4];
+                [enc setBuffer:s->buf_spin_ints ? borrow_buf(s->buf_spin_ints) : borrow_buf(s->buf_dummy) offset:0 atIndex:5];
+                [enc setBuffer:b_groups_full offset:0 atIndex:14];
+                [enc setBuffer:b_grelax_full offset:0 atIndex:15];
+                [enc setBuffer:b_relax_tbl offset:0 atIndex:22];
+                [enc setBuffer:b_gcoeffs offset:0 atIndex:24];
+                [enc dispatchThreads:MTLSizeMake((NSUInteger)N, (NSUInteger)n_groups, 1)
+               threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
+                [enc endEncoding];
+                filled_full_groups = 1;
+            }
+
             id<MTLBuffer> b_groups_pass = b_groups_full;
             if (!full_groups_fit) {
                 /* Collect <= max_groups_pass unique groups without cutting a segment */
@@ -3032,6 +3079,8 @@ int dsm_metal_session_run_chunk(
                     if (seg_cur < sub_seg1 && c->segment_first[seg_cur] == i_cur) {
                         next_i = c->segment_end[seg_cur];
                         next_seg++;
+                    } else if (ip[i_cur].pad0 > 1u && i_cur + (int32_t)ip[i_cur].pad0 <= sub_i1) {
+                        next_i = i_cur + (int32_t)ip[i_cur].pad0;
                     }
                     int32_t extra = 0;
                     for (int32_t k = i_cur; k < next_i; k++) {
@@ -3173,27 +3222,31 @@ int dsm_metal_session_run_chunk(
                 [enc endEncoding];
             }
 
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            dt_s += mach_seconds(mach_absolute_time() - t_cb0);
+
+            if ([cmd status] == MTLCommandBufferStatusError) {
+                NSError *cerr = [cmd error];
+                const char *desc = cerr ? [[cerr localizedDescription] UTF8String] : "GPU execution error";
+                free(group_remap);
+                free(all_gh);
+                free(all_gr);
+                free(ckpt_payload_map);
+                set_err(err_buf, err_buf_size, desc);
+                return -1;
+            }
+
             sub_i0 = sub_i1;
             sub_seg0 = sub_seg1;
         }
 
-        [cmd commit];
-        [cmd waitUntilCompleted];
-        double dt_s = mach_seconds(mach_absolute_time() - t0);
         if (gpu_seconds) *gpu_seconds += dt_s;
         if (build_seconds) *build_seconds += 0.0;
 
         free(group_remap);
         free(all_gh);
         free(all_gr);
-
-        if ([cmd status] == MTLCommandBufferStatusError) {
-            NSError *cerr = [cmd error];
-            const char *desc = cerr ? [[cerr localizedDescription] UTF8String] : "GPU execution error";
-            free(ckpt_payload_map);
-            set_err(err_buf, err_buf_size, desc);
-            return -1;
-        }
 
         if (stepwise_spins) {
             *stepwise_spins += (int64_t)(*sw_ptr);

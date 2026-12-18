@@ -1,0 +1,77 @@
+{
+  "title": "1H DCE perfusion phantom (Extended Tofts, non-mouse)",
+  "description": "Cylindrical tissue phantom with an arterial input vessel (AIF), two Extended Tofts perfusion compartments (Ktrans 0.15 and 0.60 /min) and a static reference vial using Gd-DOTA.",
+  "design": {
+    "schema_version": 1,
+    "name": "1H DCE Perfusion Phantom (Tofts)",
+    "shape": [32, 32, 8],
+    "fov_m": [0.12, 0.12, 0.04],
+    "field_strength_t": 3.0,
+    "nucleus": "H1",
+    "spectral_reference_ppm": 4.7,
+    "spectral_window_center_ppm": 4.7,
+    "spectral_bandwidth_ppm": 5.0,
+    "spectral_points": 257,
+    "supersampling_enabled": false,
+    "temperature_k": 310.15,
+    "dce_enabled": true,
+    "dce_agent": "gd_dota",
+    "dce_bolus_arrival_s": 8.0,
+    "dce_bolus_duration_s": 14.0,
+    "dce_peak_conc_mm": 4.0,
+    "dce_duration_s": 120.0,
+    "dce_step_s": 0.5,
+    "shapes": [
+      {
+        "name": "Background tissue",
+        "kind": "cylinder",
+        "center": [0.5, 0.5, 0.5],
+        "size": [0.82, 0.82, 0.9],
+        "t1_s": 1.2,
+        "replace_underlying": false,
+        "peaks": [{"name": "Water", "amplitude": 1.0, "frequency_ppm": 0.0, "t1_s": 1.2, "t2_star_s": 0.06}],
+        "dce": {"mode": "tofts", "ktrans_min_inv": 0.05, "ve": 0.12, "vp": 0.01}
+      },
+      {
+        "name": "Arterial vessel (AIF)",
+        "kind": "cylinder",
+        "center": [0.5, 0.72, 0.5],
+        "size": [0.14, 0.14, 0.9],
+        "t1_s": 1.65,
+        "replace_underlying": true,
+        "peaks": [{"name": "Water", "amplitude": 1.0, "frequency_ppm": 0.0, "t1_s": 1.65, "t2_star_s": 0.15}],
+        "dce": {"mode": "aif", "arrival_delay_s": 0.0}
+      },
+      {
+        "name": "Low perfusion (Ktrans 0.15)",
+        "kind": "cylinder",
+        "center": [0.32, 0.42, 0.5],
+        "size": [0.2, 0.2, 0.9],
+        "t1_s": 1.35,
+        "replace_underlying": true,
+        "peaks": [{"name": "Water", "amplitude": 1.0, "frequency_ppm": 0.0, "t1_s": 1.35, "t2_star_s": 0.08}],
+        "dce": {"mode": "tofts", "ktrans_min_inv": 0.15, "ve": 0.2, "vp": 0.02, "arrival_delay_s": 2.0}
+      },
+      {
+        "name": "High perfusion (Ktrans 0.60)",
+        "kind": "cylinder",
+        "center": [0.68, 0.42, 0.5],
+        "size": [0.2, 0.2, 0.9],
+        "t1_s": 1.45,
+        "replace_underlying": true,
+        "peaks": [{"name": "Water", "amplitude": 1.0, "frequency_ppm": 0.0, "t1_s": 1.45, "t2_star_s": 0.09}],
+        "dce": {"mode": "tofts", "ktrans_min_inv": 0.6, "ve": 0.3, "vp": 0.06, "arrival_delay_s": 1.5}
+      },
+      {
+        "name": "Static reference",
+        "kind": "cylinder",
+        "center": [0.5, 0.25, 0.5],
+        "size": [0.16, 0.16, 0.9],
+        "t1_s": 1.0,
+        "replace_underlying": true,
+        "peaks": [{"name": "Water", "amplitude": 1.0, "frequency_ppm": 0.0, "t1_s": 1.0, "t2_star_s": 0.08}],
+        "dce": {"mode": "none"}
+      }
+    ]
+  }
+}

@@ -1,0 +1,77 @@
+{
+  "title": "1H Circulating ASL perfusion phantom (4 sectors + return tube)",
+  "description": "Porous gel chamber split into four 90-degree sectors with 3%, 6%, 9%, 12% upward-flowing fluid fraction (6 mm/s) and a flux-conserving return tube. Pair with fair_asl.",
+  "design": {
+    "schema_version": 1,
+    "name": "Circulating Perfusion Phantom (ASL)",
+    "shape": [32, 32, 20],
+    "fov_m": [0.08, 0.08, 0.06],
+    "field_strength_t": 3.0,
+    "nucleus": "H1",
+    "spectral_reference_ppm": 4.7,
+    "spectral_window_center_ppm": 4.7,
+    "spectral_bandwidth_ppm": 5.0,
+    "spectral_points": 257,
+    "supersampling_enabled": false,
+    "temperature_k": 293.15,
+    "flow_boundary_mode": "periodic",
+    "flow_fluid_t1_s": 1.65,
+    "flow_fluid_t2_s": 0.15,
+    "shapes": [
+      {
+        "name": "Sector 1 (3% fluid)",
+        "kind": "cylinder",
+        "center": [0.5, 0.5, 0.5],
+        "size": [0.6, 0.6, 1.0],
+        "t1_s": 1.4,
+        "replace_underlying": true,
+        "sector_angle_deg": [0.0, 90.0],
+        "peaks": [{"name": "Water", "amplitude": 1.0, "frequency_ppm": 0.0, "t1_s": 1.4, "t2_star_s": 0.09}],
+        "flow": {"mode": "plug_local_axis", "axial_speed_m_s": 0.006, "fluid_fraction": 0.03}
+      },
+      {
+        "name": "Sector 2 (6% fluid)",
+        "kind": "cylinder",
+        "center": [0.5, 0.5, 0.5],
+        "size": [0.6, 0.6, 1.0],
+        "t1_s": 1.4,
+        "replace_underlying": true,
+        "sector_angle_deg": [90.0, 180.0],
+        "peaks": [{"name": "Water", "amplitude": 1.0, "frequency_ppm": 0.0, "t1_s": 1.4, "t2_star_s": 0.09}],
+        "flow": {"mode": "plug_local_axis", "axial_speed_m_s": 0.006, "fluid_fraction": 0.06}
+      },
+      {
+        "name": "Sector 3 (9% fluid)",
+        "kind": "cylinder",
+        "center": [0.5, 0.5, 0.5],
+        "size": [0.6, 0.6, 1.0],
+        "t1_s": 1.4,
+        "replace_underlying": true,
+        "sector_angle_deg": [180.0, 270.0],
+        "peaks": [{"name": "Water", "amplitude": 1.0, "frequency_ppm": 0.0, "t1_s": 1.4, "t2_star_s": 0.09}],
+        "flow": {"mode": "plug_local_axis", "axial_speed_m_s": 0.006, "fluid_fraction": 0.09}
+      },
+      {
+        "name": "Sector 4 (12% fluid)",
+        "kind": "cylinder",
+        "center": [0.5, 0.5, 0.5],
+        "size": [0.6, 0.6, 1.0],
+        "t1_s": 1.4,
+        "replace_underlying": true,
+        "sector_angle_deg": [270.0, 360.0],
+        "peaks": [{"name": "Water", "amplitude": 1.0, "frequency_ppm": 0.0, "t1_s": 1.4, "t2_star_s": 0.09}],
+        "flow": {"mode": "plug_local_axis", "axial_speed_m_s": 0.006, "fluid_fraction": 0.12}
+      },
+      {
+        "name": "Return tube",
+        "kind": "cylinder",
+        "center": [0.9125, 0.5, 0.5],
+        "size": [0.1, 0.1, 1.0],
+        "t1_s": 1.65,
+        "replace_underlying": true,
+        "peaks": [{"name": "Water", "amplitude": 1.0, "frequency_ppm": 0.0, "t1_s": 1.65, "t2_star_s": 0.15}],
+        "flow": {"mode": "plug_local_axis", "axial_speed_m_s": -0.0162, "fluid_fraction": 1.0}
+      }
+    ]
+  }
+}

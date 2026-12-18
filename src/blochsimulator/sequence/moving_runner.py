@@ -40,6 +40,47 @@ _DEFAULT_CHUNK_PARTICLES_INTERACTIVE = 262_144
 _DEFAULT_CHUNK_PARTICLES_BATCH = 2_097_152
 
 
+def _estimate_bytecode_substeps_per_particle(
+    bytecode,
+    *,
+    motion_active: bool = True,
+    motion_timestep_s: float = 1e-3,
+    idle_motion_timestep_s: float | None = None,
+) -> int:
+    """Estimate actual per-particle Bloch/motion substeps executed by moving kernels."""
+    ops = bytecode.ops
+    n_rf_halfsteps = 2 * int(bytecode.n_rf_steps)
+    if ops.size == 0:
+        return max(1, n_rf_halfsteps)
+
+    kinds = ops["kind"]
+    free_mask = (kinds == 0) & (ops["dt"] > 0.0)
+    n_free = int(np.count_nonzero(free_mask))
+    non_free_ops = int(ops.size) - n_free
+
+    if n_free == 0:
+        free_substeps = 0
+    elif not motion_active:
+        free_substeps = n_free
+    else:
+        free_dt = ops["dt"][free_mask]
+        max_dt = max(1e-9, float(motion_timestep_s))
+        idle_dt = (
+            max(max_dt, float(idle_motion_timestep_s))
+            if (idle_motion_timestep_s is not None and idle_motion_timestep_s > 0.0)
+            else max_dt
+        )
+        is_idle = (
+            (ops["gx"][free_mask] == 0.0)
+            & (ops["gy"][free_mask] == 0.0)
+            & (ops["gz"][free_mask] == 0.0)
+        )
+        caps = np.where(is_idle, idle_dt, max_dt)
+        free_substeps = int(np.sum(np.maximum(1.0, np.ceil(free_dt / caps - 1e-5))))
+
+    return max(1, free_substeps + non_free_ops + n_rf_halfsteps)
+
+
 def _compute_moving_chunk_size(
     n_items: int,
     *,
@@ -48,8 +89,13 @@ def _compute_moving_chunk_size(
     actual_backend: str,
     interactive: bool,
     spins_per_voxel: int = 1,
+    motion_active: bool = True,
+    motion_timestep_s: float = 1e-3,
+    idle_motion_timestep_s: float | None = None,
+    track_conc: bool = False,
+    n_checkpoints: int = 0,
 ) -> int:
-    """Choose chunk size balancing GPU saturation with smooth interactive progress."""
+    """Choose chunk size balancing GPU saturation, memory, and responsive progress."""
     if n_items <= 0:
         return 1
     max_part = (
@@ -57,17 +103,36 @@ def _compute_moving_chunk_size(
         if interactive
         else _DEFAULT_CHUNK_PARTICLES_BATCH
     )
+
+    substeps = _estimate_bytecode_substeps_per_particle(
+        bytecode,
+        motion_active=motion_active,
+        motion_timestep_s=motion_timestep_s,
+        idle_motion_timestep_s=idle_motion_timestep_s,
+    )
+    npools_eff = max(1, int(effective_npools))
+    conc_mult = 2 if (track_conc or npools_eff > 1) else 1
+    ops_per_part = max(1, substeps * npools_eff * conc_mult)
+
     if interactive:
-        ops_per_part = max(
-            1,
-            (int(bytecode.n_ops) + 2 * int(bytecode.n_rf_steps))
-            * max(1, int(effective_npools)),
-        )
-        # Keep Metal GPU fully occupied (>= 16k particles/chunk) while updating
-        # progress roughly every 0.3-1.0 s on heavy multi-repetition sequences.
-        target_work = 1_500_000_000 if actual_backend == "metal" else 150_000_000
-        min_part = 16_384 if actual_backend == "metal" else 4_096
-        max_part = max(min_part, min(max_part, int(target_work // ops_per_part)))
+        # Target ~0.4-0.8 s per particle chunk for smooth GUI progress & cancellation
+        # (inside each chunk, bloch_moving_metal.m further slices command buffers
+        # to ~50 ms so macOS WindowServer stays responsive).
+        target_work = 400_000_000 if actual_backend == "metal" else 80_000_000
+        min_part = 2_048 if actual_backend == "metal" else 1_024
+    else:
+        target_work = 3_000_000_000 if actual_backend == "metal" else 600_000_000
+        min_part = 4_096 if actual_backend == "metal" else 1_024
+
+    max_part = max(min_part, min(max_part, int(target_work // ops_per_part)))
+
+    # Bound per-chunk temporary checkpoint buffers (host FP64 + Metal shared buffers)
+    # to <= 256 MiB so Unified Memory never thrashes on multi-checkpoint runs.
+    if n_checkpoints > 0:
+        bytes_per_part_ckpt = int(n_checkpoints) * (npools_eff * 48 + 44)
+        ckpt_cap = max(1_024, (256 * 1024 * 1024) // max(1, bytes_per_part_ckpt))
+        max_part = min(max_part, ckpt_cap)
+
     chunk_items = max(1, max_part // max(1, int(spins_per_voxel)))
     return min(int(n_items), chunk_items)
 
@@ -684,6 +749,11 @@ def run_moving_sequence_backend(
         actual_backend=actual_backend,
         interactive=interactive,
         spins_per_voxel=spins_per_voxel,
+        motion_active=bool(comp_motion.flags != 0),
+        motion_timestep_s=cfg.motion_timestep_s,
+        idle_motion_timestep_s=cfg.idle_motion_timestep_s,
+        track_conc=False,
+        n_checkpoints=n_checkpoints,
     )
 
     coil_signal = np.zeros((n_rx_coils, n_adc), dtype=np.complex128)
@@ -1534,6 +1604,11 @@ def run_moving_dynamic_backend(
         actual_backend=actual_backend,
         interactive=interactive,
         spins_per_voxel=1,
+        motion_active=bool(motion.flags != 0),
+        motion_timestep_s=cfg.motion_timestep_s,
+        idle_motion_timestep_s=cfg.idle_motion_timestep_s,
+        track_conc=True,
+        n_checkpoints=n_checkpoints,
     )
 
     species_signal_full = np.zeros((npools, n_rx_coils, n_adc), dtype=np.complex128)

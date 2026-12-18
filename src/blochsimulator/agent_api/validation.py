@@ -342,6 +342,54 @@ def _check_cross_fields(data: Dict[str, Any], report: _Report) -> None:
         report.error(
             "lactate_peak_name", "must differ from pyruvate_peak_name", lactate
         )
+    if data.get("dce_enabled") and data.get("dynamic_enabled"):
+        report.error(
+            "dce_enabled",
+            "cannot be combined with dynamic_enabled (13C pyruvate-lactate kinetics)",
+        )
+    if (
+        data.get("barrier_transmission_prob", 0.0)
+        and data.get("barrier_permeability_m_s") is not None
+        and float(data.get("barrier_permeability_m_s") or 0.0) > 0.0
+    ):
+        report.error(
+            "barrier_permeability_m_s",
+            "cannot be combined with barrier_transmission_prob > 0",
+        )
+    for name in ("flow_pulsatility_curve", "dce_aif_curve"):
+        _check_curve(data.get(name), name, report)
+    for index, shape in shapes:
+        path = f"shapes[{index}]"
+        if (
+            shape.get("sector_angle_deg") is not None
+            and shape.get("kind") != "cylinder"
+        ):
+            report.error(
+                f"{path}.sector_angle_deg",
+                "is only supported when kind is 'cylinder'",
+            )
+        dce = shape.get("dce")
+        if isinstance(dce, dict):
+            _check_curve(
+                dce.get("custom_delta_r1_curve"),
+                f"{path}.dce.custom_delta_r1_curve",
+                report,
+            )
+            _check_curve(
+                dce.get("custom_delta_r2_curve"),
+                f"{path}.dce.custom_delta_r2_curve",
+                report,
+            )
+            if dce.get("mode") == "tofts":
+                ve = float(dce.get("ve", 0.2))
+                vp = float(dce.get("vp", 0.02))
+                ktrans = float(dce.get("ktrans_min_inv", 0.0))
+                if ve + vp > 1.0 + 1e-9:
+                    report.error(f"{path}.dce.ve", "ve + vp must not exceed 1")
+                if ktrans > 0.0 and ve <= 0.0:
+                    report.error(
+                        f"{path}.dce.ve", "ve must be > 0 when ktrans_min_inv > 0"
+                    )
 
 
 # --------------------------------------------------------------------------

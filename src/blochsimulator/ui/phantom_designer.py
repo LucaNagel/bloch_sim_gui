@@ -49,6 +49,7 @@ from ..dynamic_phantom import (
     simulate_two_pool_kinetics,
 )
 from ..default_phantoms import DEFAULT_SPECTRAL_BANDWIDTH_PPM, DEFAULT_SPECTRAL_POINTS
+from ..motion_phantoms import PHANTOM_DESIGN_TEMPLATES, make_phantom_design_template
 from ..paths import workspace_directory
 from ..metabolite_presets import MetabolitePreset, metabolite_presets
 from ..phantom_design import (
@@ -74,6 +75,7 @@ from .fundamental_inputs import (
     ConfirmedDoubleSpinBox,
 )
 from .styles import BOLD_GROUP_TITLES_STYLE
+from .phantom_motion_tabs import PhantomDiffusionTab, PhantomPerfusionTab
 from .widgets import ExplicitAcceptDialog
 from .theme import color as theme_color, set_tone
 
@@ -313,29 +315,62 @@ def _shape_preview_mesh(item, fov_mm):
             dtype=np.uint32,
         )
     elif item.kind == "cylinder":
-        segments = 36
-        angle = np.linspace(0.0, 2.0 * np.pi, segments, endpoint=False)
-        ring = np.column_stack((np.cos(angle), np.sin(angle)))
-        vertices = np.vstack(
-            (
-                np.column_stack((ring, -np.ones(segments))),
-                np.column_stack((ring, np.ones(segments))),
-                (0.0, 0.0, -1.0),
-                (0.0, 0.0, 1.0),
+        sector = getattr(item, "sector_angle_deg", None)
+        if sector is not None and (float(sector[1]) - float(sector[0])) < 360.0 - 1e-6:
+            segments = 24
+            angle = np.deg2rad(
+                np.linspace(float(sector[0]), float(sector[1]), segments + 1)
             )
-        )
-        faces = []
-        for index in range(segments):
-            nxt = (index + 1) % segments
-            faces.extend(
+            arc = np.column_stack((np.cos(angle), np.sin(angle)))
+            ring = np.vstack(((0.0, 0.0), arc))
+            n_ring = len(ring)
+            vertices = np.vstack(
                 (
-                    (index, nxt, segments + nxt),
-                    (index, segments + nxt, segments + index),
-                    (2 * segments, nxt, index),
-                    (2 * segments + 1, segments + index, segments + nxt),
+                    np.column_stack((ring, -np.ones(n_ring))),
+                    np.column_stack((ring, np.ones(n_ring))),
                 )
             )
-        faces = np.asarray(faces, dtype=np.uint32)
+            faces = []
+            for index in range(1, n_ring - 1):
+                faces.extend(
+                    (
+                        (0, index + 1, index),
+                        (n_ring, n_ring + index, n_ring + index + 1),
+                    )
+                )
+            for index in range(n_ring):
+                nxt = (index + 1) % n_ring
+                faces.extend(
+                    (
+                        (index, nxt, n_ring + nxt),
+                        (index, n_ring + nxt, n_ring + index),
+                    )
+                )
+            faces = np.asarray(faces, dtype=np.uint32)
+        else:
+            segments = 36
+            angle = np.linspace(0.0, 2.0 * np.pi, segments, endpoint=False)
+            ring = np.column_stack((np.cos(angle), np.sin(angle)))
+            vertices = np.vstack(
+                (
+                    np.column_stack((ring, -np.ones(segments))),
+                    np.column_stack((ring, np.ones(segments))),
+                    (0.0, 0.0, -1.0),
+                    (0.0, 0.0, 1.0),
+                )
+            )
+            faces = []
+            for index in range(segments):
+                nxt = (index + 1) % segments
+                faces.extend(
+                    (
+                        (index, nxt, segments + nxt),
+                        (index, segments + nxt, segments + index),
+                        (2 * segments, nxt, index),
+                        (2 * segments + 1, segments + index, segments + nxt),
+                    )
+                )
+            faces = np.asarray(faces, dtype=np.uint32)
     else:
         latitude_count, longitude_count = 14, 28
         latitude = np.linspace(0.0, np.pi, latitude_count + 1)
@@ -644,7 +679,24 @@ class SpectralPhantomDesignerDialog(ExplicitAcceptDialog):
         name_row = QHBoxLayout()
         self.name_edit = QLineEdit()
         name_row.addWidget(QLabel("Name"))
-        name_row.addWidget(self.name_edit)
+        name_row.addWidget(self.name_edit, 1)
+        name_row.addWidget(QLabel("Template"))
+        self.template_combo = QComboBox()
+        self.template_combo.setObjectName("phantom_template_combo")
+        for tpl_key, tpl_label, tpl_desc, _ in PHANTOM_DESIGN_TEMPLATES:
+            self.template_combo.addItem(tpl_label, tpl_key)
+            self.template_combo.setItemData(
+                self.template_combo.count() - 1, tpl_desc, Qt.ToolTipRole
+            )
+        name_row.addWidget(self.template_combo)
+        self.load_template_button = QPushButton("Load template")
+        self.load_template_button.setObjectName("phantom_load_template_button")
+        self.load_template_button.setToolTip(
+            "Replace the current design with an editable starting template "
+            "(Diffusion ADC/DTI, Circulating ASL Perfusion, 1H DCE Tofts, IVIM)."
+        )
+        self.load_template_button.clicked.connect(self._load_selected_template)
+        name_row.addWidget(self.load_template_button)
         draw_layout.addLayout(name_row)
 
         configuration_row = QHBoxLayout()
@@ -1031,6 +1083,37 @@ class SpectralPhantomDesignerDialog(ExplicitAcceptDialog):
         # Retained as a semantic label for code inspecting the cylinder control;
         # the visible grid row stays consistently labelled "Z".
         self.z_size_label = QLabel("Z size")
+        self.replace_underlying_cb = QCheckBox("Displace underlying shapes")
+        self.replace_underlying_cb.setObjectName("shape_replace_underlying_cb")
+        self.replace_underlying_cb.setToolTip(
+            "When checked, this shape carves out earlier shapes where they "
+            "overlap (ideal for vials inside a water bath or vessels in tissue)."
+        )
+        self.replace_underlying_cb.toggled.connect(self._properties_changed)
+        geometry_layout.addWidget(self.replace_underlying_cb)
+
+        self.sector_row_widget = QWidget()
+        sector_row = QHBoxLayout(self.sector_row_widget)
+        sector_row.setContentsMargins(0, 0, 0, 0)
+        self.sector_enabled_cb = QCheckBox("Sector")
+        self.sector_enabled_cb.setObjectName("shape_sector_enabled_cb")
+        self.sector_enabled_cb.setToolTip(
+            "Restrict a cylinder to an angular wedge [start°, end°] (e.g. for "
+            "multi-sector perfusion chambers)."
+        )
+        self.sector_start_spin = self._number_spin(-360.0, 360.0, 0.0, "°")
+        self.sector_start_spin.setDecimals(1)
+        self.sector_end_spin = self._number_spin(-360.0, 720.0, 90.0, "°")
+        self.sector_end_spin.setDecimals(1)
+        self.sector_enabled_cb.toggled.connect(self._properties_changed)
+        self.sector_start_spin.valueChanged.connect(self._properties_changed)
+        self.sector_end_spin.valueChanged.connect(self._properties_changed)
+        sector_row.addWidget(self.sector_enabled_cb)
+        sector_row.addWidget(self.sector_start_spin)
+        sector_row.addWidget(QLabel("to"))
+        sector_row.addWidget(self.sector_end_spin)
+        geometry_layout.addWidget(self.sector_row_widget)
+
         self.xy_info = QLabel()
         self.xy_info.setWordWrap(True)
         geometry_layout.addWidget(self.xy_info)
@@ -1129,6 +1212,26 @@ class SpectralPhantomDesignerDialog(ExplicitAcceptDialog):
             self.tabs.indexOf(self.region_page),
             "Simulate only part of the phantom: a smaller FOV around the "
             "isocentre and/or a ppm range of its peaks.",
+        )
+
+        self.diffusion_tab = PhantomDiffusionTab()
+        self.diffusion_tab.design_changed.connect(self._on_motion_tab_changed)
+        self.diffusion_tab.shape_selected.connect(self._on_external_shape_selected)
+        self.tabs.addTab(self.diffusion_tab, "Diffusion")
+        self.tabs.setTabToolTip(
+            self.tabs.indexOf(self.diffusion_tab),
+            "Per-shape isotropic ADC, anisotropic DTI tensors, IVIM and "
+            "semi-permeable compartment barriers.",
+        )
+
+        self.perfusion_tab = PhantomPerfusionTab()
+        self.perfusion_tab.design_changed.connect(self._on_motion_tab_changed)
+        self.perfusion_tab.shape_selected.connect(self._on_external_shape_selected)
+        self.tabs.addTab(self.perfusion_tab, "Perfusion && Flow")
+        self.tabs.setTabToolTip(
+            self.tabs.indexOf(self.perfusion_tab),
+            "Non-mouse dynamic perfusion: Lagrangian flow / ASL hybrid "
+            "compartments and 1H-DCE Extended Tofts contrast kinetics.",
         )
 
         self.tabs.addTab(self._build_kinetics_page(), "Kinetics / kPL")
@@ -2169,6 +2272,8 @@ class SpectralPhantomDesignerDialog(ExplicitAcceptDialog):
             self.shape_list.addItem(item.name)
             self._create_roi(item, index)
         self._refresh_kinetics_preview_shapes()
+        self.diffusion_tab.set_design(self.design, 0)
+        self.perfusion_tab.set_design(self.design, 0)
         self._updating = False
         self._simulation_region_changed()
         self._refresh_metabolite_presets()
@@ -2292,12 +2397,25 @@ class SpectralPhantomDesignerDialog(ExplicitAcceptDialog):
             self.shape_kpl.setValue(
                 item.effective_kpl_s_inv(self.design.default_kpl_s_inv)
             )
+            self.replace_underlying_cb.setChecked(bool(item.replace_underlying))
+            has_sector = item.kind == "cylinder" and item.sector_angle_deg is not None
+            self.sector_enabled_cb.setChecked(has_sector)
+            if has_sector:
+                self.sector_start_spin.setValue(float(item.sector_angle_deg[0]))
+                self.sector_end_spin.setValue(float(item.sector_angle_deg[1]))
+            else:
+                self.sector_start_spin.setValue(0.0)
+                self.sector_end_spin.setValue(90.0)
+            self.sector_start_spin.setEnabled(has_sector)
+            self.sector_end_spin.setEnabled(has_sector)
             self._populate_peaks(item)
             self._update_xy_info(row)
         finally:
             # A stuck flag would silently drop every later table edit.
             self._updating = False
         self._set_kinetics_preview_shape(row)
+        self.diffusion_tab.select_shape(row)
+        self.perfusion_tab.select_shape(row)
         self._update_roi_highlights(row)
         self._update_shape_preview()
         self._update_kinetics_preview()
@@ -2307,6 +2425,7 @@ class SpectralPhantomDesignerDialog(ExplicitAcceptDialog):
         is_cylinder = item.kind == "cylinder"
         self.z_size_label.setText("Cylinder length" if is_cylinder else "Z size")
         self.z_size.setMaximum(1000.0 if is_cylinder else 100.0)
+        self.sector_row_widget.setVisible(is_cylinder)
 
     def _roi_changed(self):
         if self._updating:
@@ -2515,6 +2634,21 @@ class SpectralPhantomDesignerDialog(ExplicitAcceptDialog):
         item.size = size
         item.rotation_deg = tuple(widget.value() for widget in self.rotation_spins)
         item.kpl_s_inv = self.shape_kpl.value()
+        item.replace_underlying = bool(self.replace_underlying_cb.isChecked())
+        if item.kind == "cylinder" and self.sector_enabled_cb.isChecked():
+            start_deg = float(self.sector_start_spin.value())
+            end_deg = float(self.sector_end_spin.value())
+            if end_deg <= start_deg:
+                end_deg = start_deg + 1.0
+            elif end_deg - start_deg > 360.0:
+                end_deg = start_deg + 360.0
+            item.sector_angle_deg = (start_deg, end_deg)
+            self.sector_start_spin.setEnabled(True)
+            self.sector_end_spin.setEnabled(True)
+        else:
+            item.sector_angle_deg = None
+            self.sector_start_spin.setEnabled(False)
+            self.sector_end_spin.setEnabled(False)
         self.shape_list.item(row).setText(item.name)
         roi = self._rois[row]
         previous = roi.blockSignals(True)
@@ -2528,6 +2662,11 @@ class SpectralPhantomDesignerDialog(ExplicitAcceptDialog):
         self._update_shape_projection(row)
         if item.name != previous_name:
             self._refresh_kinetics_preview_shapes()
+            self.diffusion_tab.sync_shape_list(row)
+            self.perfusion_tab.sync_shape_list(row)
+        else:
+            self.diffusion_tab.select_shape(row)
+            self.perfusion_tab.select_shape(row)
         self._update_shape_preview()
         self._update_kinetics_preview()
         self._update_spectral_preview()
@@ -3239,6 +3378,8 @@ class SpectralPhantomDesignerDialog(ExplicitAcceptDialog):
         self.shape_list.addItem(item.name)
         self._create_roi(item, len(self.design.shapes) - 1)
         self._refresh_kinetics_preview_shapes()
+        self.diffusion_tab.sync_shape_list(len(self.design.shapes) - 1)
+        self.perfusion_tab.sync_shape_list(len(self.design.shapes) - 1)
         self.shape_list.setCurrentRow(len(self.design.shapes) - 1)
 
     def _add_shape(self, kind):
@@ -3284,6 +3425,12 @@ class SpectralPhantomDesignerDialog(ExplicitAcceptDialog):
         self.design.shapes.pop(row)
         self.shape_list.takeItem(row)
         self._refresh_kinetics_preview_shapes()
+        self.diffusion_tab.sync_shape_list(
+            min(row, max(0, len(self.design.shapes) - 1))
+        )
+        self.perfusion_tab.sync_shape_list(
+            min(row, max(0, len(self.design.shapes) - 1))
+        )
         if self.design.shapes:
             self.shape_list.setCurrentRow(min(row, len(self.design.shapes) - 1))
         else:
@@ -3415,12 +3562,50 @@ class SpectralPhantomDesignerDialog(ExplicitAcceptDialog):
         else:
             self.design.pyruvate_inflow_curve = None
             self.design.pyruvate_inflow_polarization_curve = None
+        self.diffusion_tab.sync_to_design(self.design)
+        self.perfusion_tab.sync_to_design(self.design)
+        if self.design.dce_enabled and self.design.dynamic_enabled:
+            self.design.dynamic_enabled = False
+            self.dynamic_enabled.blockSignals(True)
+            self.dynamic_enabled.setChecked(False)
+            self.dynamic_enabled.blockSignals(False)
+
+    def _load_selected_template(self):
+        key = str(self.template_combo.currentData() or "")
+        if not key:
+            return
+        self.design = make_phantom_design_template(
+            key, field_strength_t=self.field_strength_t.value()
+        )
+        self._inspector_preview_dirty = True
+        self._load_design_into_ui()
+
+    def _on_motion_tab_changed(self):
+        self._inspector_preview_dirty = True
+        if (
+            self.perfusion_tab.dce_enabled_cb.isChecked()
+            and self.dynamic_enabled.isChecked()
+        ):
+            self.dynamic_enabled.setChecked(False)
+
+    def _on_external_shape_selected(self, row: int):
+        if self._updating or not (0 <= row < len(self.design.shapes)):
+            return
+        if self.shape_list.currentRow() != row:
+            self.shape_list.setCurrentRow(row)
 
     def _tab_changed(self, index):
-        if self.tabs.widget(index) is self.region_page:
+        widget = self.tabs.widget(index)
+        if widget is self.region_page:
             self._sync_global()
             self._update_region_preview()
-        if self.tabs.widget(index) is self.inspector:
+        elif widget is self.diffusion_tab:
+            self._sync_global()
+            self.diffusion_tab.refresh_preview()
+        elif widget is self.perfusion_tab:
+            self._sync_global()
+            self.perfusion_tab.refresh_preview()
+        if widget is self.inspector:
             if self.phantom is None or self._inspector_preview_dirty:
                 self._refresh_inspector_preview()
         else:

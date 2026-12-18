@@ -656,13 +656,22 @@ def make_pulseq_diffusion_epi(
 # ---------------------------------------------------------------------------
 
 
+def _parse_float_sequence(value) -> np.ndarray:
+    """Parse a numeric sequence or a stringified array from NetCDF/Pulseq defs."""
+    if isinstance(value, str):
+        cleaned = value.replace("[", " ").replace("]", " ").replace(",", " ")
+        tokens = cleaned.split()
+        return np.asarray([float(tok) for tok in tokens], dtype=float)
+    return np.atleast_1d(np.asarray(value, dtype=float))
+
+
 def diffusion_schedule_from_definitions(definitions: Mapping) -> tuple:
     """Return ``(b_values_s_per_mm2, directions)`` stored by the builder."""
     lowered = {str(k).lower(): v for k, v in dict(definitions).items()}
     if "diffusionbvalues" not in lowered:
         raise ValueError("sequence carries no DiffusionBValues definition")
-    b_values = np.atleast_1d(np.asarray(lowered["diffusionbvalues"], dtype=float))
-    directions = np.asarray(lowered["diffusiondirections"], dtype=float).reshape(-1, 3)
+    b_values = _parse_float_sequence(lowered["diffusionbvalues"])
+    directions = _parse_float_sequence(lowered["diffusiondirections"]).reshape(-1, 3)
     return b_values, directions
 
 

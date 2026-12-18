@@ -1,0 +1,25 @@
+{
+  "title": "1H FAIR ASL (2D EPI perfusion)",
+  "description": "Flow-sensitive alternating inversion recovery pulsed ASL with hyperbolic-secant inversion (TI 1.2 s, slab factor 2×), 2 control/label pairs and 1 M0 scan on an 80 mm FOV.",
+  "design": {
+    "schema_version": 1,
+    "sequence": "fair_asl",
+    "nucleus": "H1",
+    "scanner": {
+      "max_grad_mtm": 40,
+      "max_slew_tms": 150
+    },
+    "parameters": {
+      "fov_m": [0.08, 0.08],
+      "matrix": [32, 32],
+      "sampling_bandwidth_hz": 50000,
+      "inversion_time_s": 1.2,
+      "label_control_pairs": 2,
+      "m0_scans": 1,
+      "dummy_scans": 1,
+      "inversion_slab_factor": 2.0,
+      "slice_thickness_m": 0.006,
+      "repetition_time_s": 4.0
+    }
+  }
+}

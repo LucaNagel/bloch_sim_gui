@@ -1,0 +1,105 @@
+{
+  "title": "1H Diffusion ADC / DTI vial phantom (3 T)",
+  "description": "Water cylinder (ADC 2.0e-3 mm²/s) with six isotropic ADC vials (0.3–1.8e-3 mm²/s) and a central anisotropic fibre vial (FA ≈ 0.8 along x). Pair with diffusion_epi.",
+  "design": {
+    "schema_version": 1,
+    "name": "Diffusion ADC/DTI Vial Phantom",
+    "shape": [48, 48, 4],
+    "fov_m": [0.15, 0.15, 0.02],
+    "field_strength_t": 3.0,
+    "nucleus": "H1",
+    "spectral_reference_ppm": 4.7,
+    "spectral_window_center_ppm": 4.7,
+    "spectral_bandwidth_ppm": 5.0,
+    "spectral_points": 257,
+    "supersampling_enabled": false,
+    "temperature_k": 293.15,
+    "shapes": [
+      {
+        "name": "Water bath",
+        "kind": "cylinder",
+        "center": [0.5, 0.5, 0.5],
+        "size": [0.8667, 0.8667, 1.0],
+        "t1_s": 1.0,
+        "replace_underlying": false,
+        "peaks": [{"name": "Water", "amplitude": 1.0, "frequency_ppm": 0.0, "t1_s": 1.0, "t2_star_s": 0.35}],
+        "diffusion": {"mode": "isotropic", "adc_mm2_s": 0.002}
+      },
+      {
+        "name": "Vial 1 (0.3e-3)",
+        "kind": "cylinder",
+        "center": [0.7667, 0.5, 0.5],
+        "size": [0.1867, 0.1867, 1.0],
+        "t1_s": 1.0,
+        "replace_underlying": true,
+        "peaks": [{"name": "Water", "amplitude": 1.0, "frequency_ppm": 0.0, "t1_s": 1.0, "t2_star_s": 0.10}],
+        "diffusion": {"mode": "isotropic", "adc_mm2_s": 0.0003}
+      },
+      {
+        "name": "Vial 2 (0.6e-3)",
+        "kind": "cylinder",
+        "center": [0.6333, 0.7309, 0.5],
+        "size": [0.1867, 0.1867, 1.0],
+        "t1_s": 1.0,
+        "replace_underlying": true,
+        "peaks": [{"name": "Water", "amplitude": 1.0, "frequency_ppm": 0.0, "t1_s": 1.0, "t2_star_s": 0.13}],
+        "diffusion": {"mode": "isotropic", "adc_mm2_s": 0.0006}
+      },
+      {
+        "name": "Vial 3 (0.9e-3)",
+        "kind": "cylinder",
+        "center": [0.3667, 0.7309, 0.5],
+        "size": [0.1867, 0.1867, 1.0],
+        "t1_s": 1.0,
+        "replace_underlying": true,
+        "peaks": [{"name": "Water", "amplitude": 1.0, "frequency_ppm": 0.0, "t1_s": 1.0, "t2_star_s": 0.16}],
+        "diffusion": {"mode": "isotropic", "adc_mm2_s": 0.0009}
+      },
+      {
+        "name": "Vial 4 (1.2e-3)",
+        "kind": "cylinder",
+        "center": [0.2333, 0.5, 0.5],
+        "size": [0.1867, 0.1867, 1.0],
+        "t1_s": 1.0,
+        "replace_underlying": true,
+        "peaks": [{"name": "Water", "amplitude": 1.0, "frequency_ppm": 0.0, "t1_s": 1.0, "t2_star_s": 0.20}],
+        "diffusion": {"mode": "isotropic", "adc_mm2_s": 0.0012}
+      },
+      {
+        "name": "Vial 5 (1.5e-3)",
+        "kind": "cylinder",
+        "center": [0.3667, 0.2691, 0.5],
+        "size": [0.1867, 0.1867, 1.0],
+        "t1_s": 1.0,
+        "replace_underlying": true,
+        "peaks": [{"name": "Water", "amplitude": 1.0, "frequency_ppm": 0.0, "t1_s": 1.0, "t2_star_s": 0.25}],
+        "diffusion": {"mode": "isotropic", "adc_mm2_s": 0.0015}
+      },
+      {
+        "name": "Vial 6 (1.8e-3)",
+        "kind": "cylinder",
+        "center": [0.6333, 0.2691, 0.5],
+        "size": [0.1867, 0.1867, 1.0],
+        "t1_s": 1.0,
+        "replace_underlying": true,
+        "peaks": [{"name": "Water", "amplitude": 1.0, "frequency_ppm": 0.0, "t1_s": 1.0, "t2_star_s": 0.30}],
+        "diffusion": {"mode": "isotropic", "adc_mm2_s": 0.0018}
+      },
+      {
+        "name": "Anisotropic fibre vial",
+        "kind": "cylinder",
+        "center": [0.5, 0.5, 0.5],
+        "size": [0.1867, 0.1867, 1.0],
+        "t1_s": 1.0,
+        "replace_underlying": true,
+        "peaks": [{"name": "Water", "amplitude": 1.0, "frequency_ppm": 0.0, "t1_s": 1.0, "t2_star_s": 0.12}],
+        "diffusion": {
+          "mode": "anisotropic",
+          "eigenvalues_mm2_s": [0.0017, 0.0003, 0.0003],
+          "principal_axis": [1.0, 0.0, 0.0],
+          "axis_follows_shape_rotation": true
+        }
+      }
+    ]
+  }
+}
