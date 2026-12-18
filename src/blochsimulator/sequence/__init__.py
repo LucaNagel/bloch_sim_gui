@@ -19,6 +19,15 @@ from .acquisition import (
 )
 from .bytecode import SequenceBytecode, compile_bytecode
 from .compiler import CompiledSequence, SequenceCompiler, declares_ideal_spoilers
+from .rf_aliasing import (
+    DEFAULT_RF_ALIASING_POLICY,
+    DEFAULT_RF_ALIASING_SAFETY_FACTOR,
+    RFAliasingReport,
+    RFAliasingWarning,
+    VALID_RF_ALIASING_POLICIES,
+    analyze_rf_aliasing,
+    resolve_rf_timestep,
+)
 from .measured_fid import (
     AmplitudeEstimate,
     MeasuredCalibrationInputs,
@@ -465,4 +474,11 @@ __all__ = [
     "SequenceBytecode",
     "compile_bytecode",
     "resolve_encoding_frame",
+    "DEFAULT_RF_ALIASING_POLICY",
+    "DEFAULT_RF_ALIASING_SAFETY_FACTOR",
+    "RFAliasingReport",
+    "RFAliasingWarning",
+    "VALID_RF_ALIASING_POLICIES",
+    "analyze_rf_aliasing",
+    "resolve_rf_timestep",
 ]

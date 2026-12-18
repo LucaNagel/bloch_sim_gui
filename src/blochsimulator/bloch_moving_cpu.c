@@ -542,13 +542,59 @@ static inline void apply_rf_rotation(
 }
 
 /* =========================================================================
+ * Time- & compartment-dependent DCE contrast relaxation lookup (dR1, dR2)
+ * ========================================================================= */
+static inline void eval_contrast_delta_r(
+    const bloch_moving_run_t *run,
+    const bloch_moving_grid_t *g,
+    int32_t comp,
+    int32_t vessel_kind,
+    size_t vox,
+    int inside,
+    double t_mid,
+    double *dr1_out,
+    double *dr2_out
+) {
+    *dr1_out = 0.0;
+    *dr2_out = 0.0;
+    if (run->contrast_table == NULL || run->contrast_n_epochs <= 0 ||
+        run->contrast_n_compartments <= 0 || run->contrast_step_s <= 0.0) {
+        return;
+    }
+
+    int32_t cid = -1;
+    if (comp == BLOCH_COMP_VESSEL && vessel_kind >= 0) {
+        if (vessel_kind == 0 && run->contrast_arterial_comp >= 0) {
+            cid = run->contrast_arterial_comp;
+        } else if (vessel_kind == 1 && run->contrast_venous_comp >= 0) {
+            cid = run->contrast_venous_comp;
+        }
+    } else if (comp == BLOCH_COMP_CAPILLARY && run->contrast_arterial_comp >= 0) {
+        cid = run->contrast_arterial_comp;
+    }
+    if (cid < 0 && g != NULL && g->contrast_compartment_map != NULL && inside) {
+        cid = g->contrast_compartment_map[vox];
+    }
+    if (cid < 0 || cid >= run->contrast_n_compartments) {
+        return;
+    }
+
+    int32_t ep = (int32_t)floor((t_mid + run->contrast_t_offset_s) / run->contrast_step_s) - run->contrast_epoch0;
+    if (ep < 0) ep = 0;
+    if (ep >= run->contrast_n_epochs) ep = run->contrast_n_epochs - 1;
+    size_t idx = ((size_t)ep * (size_t)run->contrast_n_compartments + (size_t)cid) * 2u;
+    *dr1_out = run->contrast_table[idx + 0u];
+    *dr2_out = run->contrast_table[idx + 1u];
+}
+
+/* =========================================================================
  * Free evolution + Relaxation + Multi-pool kinetic step over duration dt
  * ========================================================================= */
 static inline void apply_free_bloch_step(
     const bloch_moving_run_t *run,
     const bloch_moving_grid_t *g,
     int32_t npools, int32_t track_conc,
-    int32_t comp,
+    int32_t comp, int32_t vessel_kind,
     double dt, double t_mid,
     double gx, double gy, double gz,
     double r_eff_x, double r_eff_y, double r_eff_z, /* physical effective pos */
@@ -566,13 +612,16 @@ static inline void apply_free_bloch_step(
         vox = grid_nearest_idx(g, b_x, b_y, b_z, &inside);
     }
 
+    double dr1 = 0.0, dr2 = 0.0;
+    eval_contrast_delta_r(run, g, comp, vessel_kind, vox, inside, t_mid, &dr1, &dr2);
+
     double gfreq = gx * r_eff_x + gy * r_eff_y + gz * r_eff_z + b0 + spin_df;
 
     if (npools == 1 && !track_conc) {
-        double r1 = (run->use_grid_fields && g != NULL && g->r1_map != NULL && inside)
-            ? g->r1_map[vox] : spin_r1;
-        double r2 = (run->use_grid_fields && g != NULL && g->r2_map != NULL && inside)
-            ? g->r2_map[vox] : spin_r2;
+        double r1 = ((run->use_grid_fields && g != NULL && g->r1_map != NULL && inside)
+            ? g->r1_map[vox] : spin_r1) + dr1;
+        double r2 = ((run->use_grid_fields && g != NULL && g->r2_map != NULL && inside)
+            ? g->r2_map[vox] : spin_r2) + dr2;
         double freq = gfreq + run->pool_offset_hz[0];
         if (run->use_grid_fields && g != NULL && g->pool_chem_hz != NULL && inside) {
             freq += g->pool_chem_hz[vox];
@@ -599,7 +648,7 @@ static inline void apply_free_bloch_step(
         }
         double s, c;
         sincos_turns(-freq * dt, &s, &c);
-        double e2 = exp(-run->pool_r2[p] * dt);
+        double e2 = exp(-(run->pool_r2[p] + dr2) * dt);
         double cr = e2 * c, ci = e2 * s;
         double nx = mx[p] * cr - my[p] * ci;
         double ny = mx[p] * ci + my[p] * cr;
@@ -629,13 +678,13 @@ static inline void apply_free_bloch_step(
         }
     }
 
-    double a = run->pool_r1[0] + ksum;
+    double a = run->pool_r1[0] + dr1 + ksum;
     double om_ea = one_minus_exp_neg(a * dt);
     double ea = 1.0 - om_ea;
     double prec = mz[0];
     mz[0] = prec * ea;
     for (int32_t j = 0; j + 1 < npools; j++) {
-        double r1b = run->pool_r1[j + 1];
+        double r1b = run->pool_r1[j + 1] + dr1;
         double om_eb = one_minus_exp_neg(r1b * dt);
         double eb = 1.0 - om_eb;
         double u = (a - r1b) * dt;
@@ -868,8 +917,14 @@ static inline void advance_motion_and_free(
     double r_eff_y = b_mid_y + wiener_extra_y + br_y;
     double r_eff_z = b_mid_z + wiener_extra_z + br_z;
 
+    int32_t vessel_kind = -1;
+    if (*comp == BLOCH_COMP_VESSEL && m->edges != NULL &&
+        *edge_id >= 0 && *edge_id < m->n_edges) {
+        vessel_kind = m->edges[*edge_id].kind;
+    }
+
     apply_free_bloch_step(
-        run, g, npools, track_conc, *comp,
+        run, g, npools, track_conc, *comp, vessel_kind,
         dt, t_mid, gx, gy, gz,
         r_eff_x, r_eff_y, r_eff_z,
         b_mid_x, b_mid_y, b_mid_z,

@@ -126,9 +126,9 @@ typedef struct {
 
     /* Vascular & extended diffusion metadata */
     int32_t n_organs;
+    int32_t n_edges;
     int32_t recirculation;
     int32_t injection_edge_idx;
-    int32_t has_restricted_mask;
     int32_t diff_is_anisotropic;
     int32_t blood_pool_idx;
     float barrier_transmission_prob;
@@ -136,6 +136,16 @@ typedef struct {
     float scalar_pseudo_diffusivity;
     float scalar_diff_chol[6];
     float pad_diff0;
+
+    /* DCE contrast relaxation metadata */
+    int32_t contrast_n_epochs;
+    int32_t contrast_n_compartments;
+    int32_t contrast_epoch0;
+    int32_t contrast_arterial_comp;
+    int32_t contrast_venous_comp;
+    float contrast_t_offset_s;
+    float contrast_step_s;
+    float pad_contrast0;
 
     /* Offsets into part_scalars slab (in floats, MOV_ABSENT if unused) */
     uint32_t off_p_r1;
@@ -168,6 +178,11 @@ typedef struct {
     uint32_t off_g_r1;
     uint32_t off_g_r2;
     uint32_t off_g_conv;
+    uint32_t off_g_contrast_table;
+
+    /* Offsets into grid_i32 slab (in int32s, MOV_ABSENT if unused) */
+    uint32_t off_gi_restricted;
+    uint32_t off_gi_contrast_comp;
 
     /* Checkpoint / final output flags */
     uint32_t has_ckpt_mc;
@@ -322,9 +337,9 @@ struct MovingMetalParams {
     float pool_offset_hz[8];
 
     int n_organs;
+    int n_edges;
     int recirculation;
     int injection_edge_idx;
-    int has_restricted_mask;
     int diff_is_anisotropic;
     int blood_pool_idx;
     float barrier_transmission_prob;
@@ -332,6 +347,15 @@ struct MovingMetalParams {
     float scalar_pseudo_diffusivity;
     float scalar_diff_chol[6];
     float pad_diff0;
+
+    int contrast_n_epochs;
+    int contrast_n_compartments;
+    int contrast_epoch0;
+    int contrast_arterial_comp;
+    int contrast_venous_comp;
+    float contrast_t_offset_s;
+    float contrast_step_s;
+    float pad_contrast0;
 
     uint off_p_r1;
     uint off_p_r2;
@@ -362,6 +386,10 @@ struct MovingMetalParams {
     uint off_g_r1;
     uint off_g_r2;
     uint off_g_conv;
+    uint off_g_contrast_table;
+
+    uint off_gi_restricted;
+    uint off_gi_contrast_comp;
 
     uint has_ckpt_mc;
     uint has_ckpt_pos;
@@ -925,10 +953,54 @@ inline void apply_rf_rotation(
     }
 }
 
+inline void eval_contrast_delta_r(
+    constant MovingMetalParams &P,
+    device const float *grid_f32,
+    device const int *grid_i32,
+    int comp,
+    int vessel_kind,
+    uint vox,
+    bool inside,
+    float t_mid,
+    thread float &dr1_out,
+    thread float &dr2_out
+) {
+    dr1_out = 0.0f;
+    dr2_out = 0.0f;
+    if (P.off_g_contrast_table == MOV_ABSENT || P.contrast_n_epochs <= 0 ||
+        P.contrast_n_compartments <= 0 || P.contrast_step_s <= 0.0f) {
+        return;
+    }
+
+    int cid = -1;
+    if (comp == COMP_VESSEL && vessel_kind >= 0) {
+        if (vessel_kind == 0 && P.contrast_arterial_comp >= 0) {
+            cid = P.contrast_arterial_comp;
+        } else if (vessel_kind == 1 && P.contrast_venous_comp >= 0) {
+            cid = P.contrast_venous_comp;
+        }
+    } else if (comp == COMP_CAPILLARY && P.contrast_arterial_comp >= 0) {
+        cid = P.contrast_arterial_comp;
+    }
+    if (cid < 0 && P.off_gi_contrast_comp != MOV_ABSENT && inside) {
+        cid = grid_i32[P.off_gi_contrast_comp + vox];
+    }
+    if (cid < 0 || cid >= P.contrast_n_compartments) {
+        return;
+    }
+
+    int ep = int(floor((t_mid + P.contrast_t_offset_s) / P.contrast_step_s)) - P.contrast_epoch0;
+    ep = clamp(ep, 0, P.contrast_n_epochs - 1);
+    uint idx = P.off_g_contrast_table + (uint(ep) * uint(P.contrast_n_compartments) + uint(cid)) * 2u;
+    dr1_out = grid_f32[idx + 0u];
+    dr2_out = grid_f32[idx + 1u];
+}
+
 inline void apply_free_bloch_step(
     constant MovingMetalParams &P,
     device const float *grid_f32,
-    int comp,
+    device const int *grid_i32,
+    int comp, int vessel_kind,
     float2 dt_ds, float t_mid,
     float2 gx, float2 gy, float2 gz,
     float2 r_eff_x, float2 r_eff_y, float2 r_eff_z,
@@ -948,16 +1020,19 @@ inline void apply_free_bloch_step(
         vox = grid_nearest_idx(P, b_x, b_y, b_z, inside);
     }
 
+    float dr1 = 0.0f, dr2 = 0.0f;
+    eval_contrast_delta_r(P, grid_f32, grid_i32, comp, vessel_kind, vox, inside, t_mid, dr1, dr2);
+
     float2 gfreq = ds_mul(gx, r_eff_x);
     gfreq = ds_add(gfreq, ds_mul(gy, r_eff_y));
     gfreq = ds_add(gfreq, ds_mul(gz, r_eff_z));
     gfreq = ds_add_f(gfreq, b0 + spin_df);
 
 #if (FC_NPOOLS == 1u) && (FC_TRACK_CONC == 0)
-    float r1 = (P.use_grid_fields != 0u && P.off_g_r1 != MOV_ABSENT && inside)
-        ? grid_f32[P.off_g_r1 + vox] : spin_r1;
-    float r2 = (P.use_grid_fields != 0u && P.off_g_r2 != MOV_ABSENT && inside)
-        ? grid_f32[P.off_g_r2 + vox] : spin_r2;
+    float r1 = ((P.use_grid_fields != 0u && P.off_g_r1 != MOV_ABSENT && inside)
+        ? grid_f32[P.off_g_r1 + vox] : spin_r1) + dr1;
+    float r2 = ((P.use_grid_fields != 0u && P.off_g_r2 != MOV_ABSENT && inside)
+        ? grid_f32[P.off_g_r2 + vox] : spin_r2) + dr2;
     float chem = (P.use_grid_fields != 0u && P.off_g_chem != MOV_ABSENT && inside)
         ? grid_f32[P.off_g_chem + vox] : 0.0f;
     float2 freq = ds_add_f(gfreq, P.pool_offset_hz[0] + chem);
@@ -978,7 +1053,7 @@ inline void apply_free_bloch_step(
         float2 freq = ds_add_f(gfreq, P.pool_offset_hz[p] + chem);
         float s, c;
         sincos_ds_freq(freq, dt_ds, s, c);
-        float e2 = exp(-P.pool_r2[p] * dt);
+        float e2 = exp(-(P.pool_r2[p] + dr2) * dt);
         float cr = e2 * c, ci = e2 * s;
         float nx = mx[p] * cr - my[p] * ci;
         float ny = mx[p] * ci + my[p] * cr;
@@ -1005,12 +1080,12 @@ inline void apply_free_bloch_step(
         }
     }
 
-    float a = P.pool_r1[0] + ksum;
+    float a = P.pool_r1[0] + dr1 + ksum;
     float ea = exp(-a * dt);
     float2 prec = mz[0];
     mz[0] = apply_decay_ds(prec, a * dt);
     for (uint j = 0; j + 1u < FC_NPOOLS; j++) {
-        float r1b = P.pool_r1[j + 1u];
+        float r1b = P.pool_r1[j + 1u] + dr1;
         float eb = exp(-r1b * dt);
         float u = (a - r1b) * dt;
         float ratio = (u >= 0.0f) ? (dt * eb * phi1_pos(u)) : (dt * ea * phi1_pos(-u));
@@ -1037,7 +1112,7 @@ inline void apply_free_bloch_step(
 inline void advance_motion_and_free(
     constant MovingMetalParams &P,
     device const float *grid_f32,
-    device const int *restricted_mask,
+    device const int *grid_i32,
     device const float *pulse_knots,
     device const VesselSeg *v_segs,
     device const VesselEdge *v_edges,
@@ -1127,7 +1202,7 @@ inline void advance_motion_and_free(
         bool inside_d = true;
         uint vox0 = 0u;
         if (P.off_g_diff != MOV_ABSENT || P.off_g_diff_chol != MOV_ABSENT ||
-            P.off_g_pseudo_diff != MOV_ABSENT || P.has_restricted_mask != 0) {
+            P.off_g_pseudo_diff != MOV_ABSENT || P.off_gi_restricted != MOV_ABSENT) {
             vox0 = grid_nearest_idx(P, x1.x, y1.x, z1.x, inside_d);
         }
 
@@ -1205,12 +1280,12 @@ inline void advance_motion_and_free(
             float2 cz = ds_add_f(z1, ddz);
 
             bool accept = true;
-            if (!is_ivim && P.has_restricted_mask != 0 && inside_d) {
+            if (!is_ivim && P.off_gi_restricted != MOV_ABSENT && inside_d) {
                 bool inside_c = true;
                 uint vox_c = grid_nearest_idx(P, cx.x, cy.x, cz.x, inside_c);
                 if (!inside_c) {
                     accept = false;
-                } else if (restricted_mask[vox_c] != restricted_mask[vox0]) {
+                } else if (grid_i32[P.off_gi_restricted + vox_c] != grid_i32[P.off_gi_restricted + vox0]) {
                     float p_trans = P.barrier_transmission_prob;
                     if (P.barrier_permeability_m_s > 0.0f && D_eff > 0.0f) {
                         float alpha = P.barrier_permeability_m_s * sqrt(PI_F * dt / D_eff);
@@ -1242,8 +1317,13 @@ inline void advance_motion_and_free(
     float2 r_eff_y = ds_add_f(b_mid_y, w_ey + br_y);
     float2 r_eff_z = ds_add_f(b_mid_z, w_ez + br_z);
 
+    int vessel_kind = -1;
+    if (comp == COMP_VESSEL && edge_id >= 0 && edge_id < P.n_edges) {
+        vessel_kind = v_edges[edge_id].kind;
+    }
+
     apply_free_bloch_step(
-        P, grid_f32, comp, dt_ds, t_mid, gx, gy, gz,
+        P, grid_f32, grid_i32, comp, vessel_kind, dt_ds, t_mid, gx, gy, gz,
         r_eff_x, r_eff_y, r_eff_z,
         b_mid_x.x, b_mid_y.x, b_mid_z.x,
         spin_r1, spin_r2, spin_df, spin_eq,
@@ -1298,7 +1378,7 @@ kernel void bloch_moving_metal_kernel(
     device float *edge_s_arr             [[buffer(10)]],
     device const float *part_scalars     [[buffer(11)]],
     device const float *grid_f32         [[buffer(12)]],
-    device const int *restricted_mask    [[buffer(13)]],
+    device const int *grid_i32           [[buffer(13)]],
     device const MovingMetalOp *ops      [[buffer(14)]],
     device const MovingMetalRfStep *rfs  [[buffer(15)]],
     device const float *pulse_knots      [[buffer(16)]],
@@ -1390,7 +1470,7 @@ kernel void bloch_moving_metal_kernel(
                     }
                     if (n_sub == 1u) {
                         advance_motion_and_free(
-                            P, grid_f32, restricted_mask, pulse_knots,
+                            P, grid_f32, grid_i32, pulse_knots,
                             v_segs, v_edges, v_nodes, v_out_edges, v_out_cdf,
                             org_meta, org_pos, org_cdf,
                             gspin, k, 0u, op.t_start, op.dt,
@@ -1406,7 +1486,7 @@ kernel void bloch_moving_metal_kernel(
                         for (uint sub = 0u; sub < n_sub; sub++) {
                             float2 t_sub = ds_add(op.t_start, ds_mul_f(h_ds, float(sub)));
                             advance_motion_and_free(
-                                P, grid_f32, restricted_mask, pulse_knots,
+                                P, grid_f32, grid_i32, pulse_knots,
                                 v_segs, v_edges, v_nodes, v_out_edges, v_out_cdf,
                                 org_meta, org_pos, org_cdf,
                                 gspin, k, sub, t_sub, h_ds,
@@ -1427,7 +1507,7 @@ kernel void bloch_moving_metal_kernel(
                         MovingMetalRfStep st = rfs[base + j];
                         float2 h_ds = ds_mul_f(st.dt, 0.5f);
                         advance_motion_and_free(
-                            P, grid_f32, restricted_mask, pulse_knots,
+                            P, grid_f32, grid_i32, pulse_knots,
                             v_segs, v_edges, v_nodes, v_out_edges, v_out_cdf,
                             org_meta, org_pos, org_cdf,
                             gspin, k, uint(2 * j), t_cur, h_ds,
@@ -1451,7 +1531,7 @@ kernel void bloch_moving_metal_kernel(
                             apply_rf_rotation(st.rf_re, st.rf_im, st.dt.x, tx_r, tx_i, mx, my, mz);
                         }
                         advance_motion_and_free(
-                            P, grid_f32, restricted_mask, pulse_knots,
+                            P, grid_f32, grid_i32, pulse_knots,
                             v_segs, v_edges, v_nodes, v_out_edges, v_out_cdf,
                             org_meta, org_pos, org_cdf,
                             gspin, k, uint(2 * j + 1), ds_add(t_cur, h_ds), h_ds,
@@ -1805,9 +1885,9 @@ int bloch_moving_run_metal(const bloch_moving_run_t *run, char *err_buf, size_t 
         }
 
         P.n_organs = m->n_organs;
+        P.n_edges = m->n_edges;
         P.recirculation = m->recirculation;
         P.injection_edge_idx = m->injection_edge_idx;
-        P.has_restricted_mask = (g != NULL && g->restricted_mask != NULL) ? 1 : 0;
         P.diff_is_anisotropic = m->diff_is_anisotropic ? 1 : 0;
         P.blood_pool_idx = m->blood_pool_idx;
         P.barrier_transmission_prob = (float)m->barrier_transmission_prob;
@@ -1817,6 +1897,17 @@ int bloch_moving_run_metal(const bloch_moving_run_t *run, char *err_buf, size_t 
             P.scalar_diff_chol[i] = (float)m->scalar_diff_chol[i];
         }
         P.pad_diff0 = 0.0f;
+
+        int has_contrast = (run->contrast_table != NULL && run->contrast_n_epochs > 0 &&
+                            run->contrast_n_compartments > 0 && run->contrast_step_s > 0.0) ? 1 : 0;
+        P.contrast_n_epochs = has_contrast ? run->contrast_n_epochs : 0;
+        P.contrast_n_compartments = has_contrast ? run->contrast_n_compartments : 0;
+        P.contrast_epoch0 = has_contrast ? run->contrast_epoch0 : 0;
+        P.contrast_arterial_comp = has_contrast ? run->contrast_arterial_comp : -1;
+        P.contrast_venous_comp = has_contrast ? run->contrast_venous_comp : -1;
+        P.contrast_t_offset_s = has_contrast ? (float)run->contrast_t_offset_s : 0.0f;
+        P.contrast_step_s = has_contrast ? (float)run->contrast_step_s : 0.0f;
+        P.pad_contrast0 = 0.0f;
 
         /* Compute offsets & pack per-particle scalars slab */
         uint32_t p_off = 0u;
@@ -1857,7 +1948,18 @@ int bloch_moving_run_metal(const bloch_moving_run_t *run, char *err_buf, size_t 
         ALLOC_GRID(g != NULL && g->r1_map != NULL, off_g_r1, nvox);
         ALLOC_GRID(g != NULL && g->r2_map != NULL, off_g_r2, nvox);
         ALLOC_GRID(g != NULL && g->conv_maps != NULL && npools > 1, off_g_conv, (size_t)(npools - 1) * nvox);
+        size_t contrast_table_elems = has_contrast
+            ? (size_t)run->contrast_n_epochs * (size_t)run->contrast_n_compartments * 2u : 0u;
+        ALLOC_GRID(has_contrast != 0, off_g_contrast_table, contrast_table_elems);
         #undef ALLOC_GRID
+
+        /* Compute offsets & pack 3D int32 grid slab (buffer(13)) */
+        uint32_t gi_off = 0u;
+        #define ALLOC_GRID_I32(cond, field, count) \
+            if (cond) { P.field = gi_off; gi_off += (uint32_t)(count); } else { P.field = MOV_ABSENT; }
+        ALLOC_GRID_I32(g != NULL && g->restricted_mask != NULL, off_gi_restricted, nvox);
+        ALLOC_GRID_I32(has_contrast != 0 && g != NULL && g->contrast_compartment_map != NULL, off_gi_contrast_comp, nvox);
+        #undef ALLOC_GRID_I32
 
         P.has_ckpt_mc = (P.ncheckpoints > 0 && track_conc && run->ckpt_mc != NULL) ? 1u : 0u;
         P.has_ckpt_pos = (P.ncheckpoints > 0 && run->ckpt_px != NULL) ? 1u : 0u;
@@ -1883,7 +1985,7 @@ int bloch_moving_run_metal(const bloch_moving_run_t *run, char *err_buf, size_t 
         id<MTLBuffer> b_es = [g_mov_device newBufferWithLength:f1_N options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_pscal = [g_mov_device newBufferWithLength:(p_off > 0 ? (size_t)p_off * sizeof(float) : 64u) options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_grid = [g_mov_device newBufferWithLength:(g_off > 0 ? (size_t)g_off * sizeof(float) : 64u) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_rmask = [g_mov_device newBufferWithLength:(P.has_restricted_mask ? nvox * sizeof(int32_t) : 64u) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_grid_i32 = [g_mov_device newBufferWithLength:(gi_off > 0 ? (size_t)gi_off * sizeof(int32_t) : 64u) options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_ops = [g_mov_device newBufferWithLength:(size_t)run->nops * sizeof(MovingMetalOp) options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_rfs = [g_mov_device newBufferWithLength:(size_t)(run->nrf_steps > 0 ? run->nrf_steps : 1) * sizeof(MovingMetalRfStep) options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_pulse = [g_mov_device newBufferWithLength:(m->pulse_n_knots > 0 ? (size_t)m->pulse_n_knots * 2u * sizeof(float) : 64u) options:MTLResourceStorageModeShared];
@@ -1913,7 +2015,7 @@ int bloch_moving_run_metal(const bloch_moving_run_t *run, char *err_buf, size_t 
         id<MTLBuffer> b_ckpt_comp = [g_mov_device newBufferWithLength:ckpt_comp_sz options:MTLResourceStorageModeShared];
 
         if (!b_px || !b_py || !b_pz || !b_mx || !b_my || !b_mz || !b_mc ||
-            !b_comp || !b_eid || !b_es || !b_pscal || !b_grid || !b_rmask ||
+            !b_comp || !b_eid || !b_es || !b_pscal || !b_grid || !b_grid_i32 ||
             !b_ops || !b_rfs || !b_pulse || !b_vsegs || !b_vedges || !b_vnodes ||
             !b_vout_e || !b_vout_c || !b_org_m || !b_org_p || !b_org_c ||
             !b_adcr || !b_adci || !b_ckpt_m || !b_ckpt_pos || !b_ckpt_comp) {
@@ -1998,11 +2100,19 @@ int bloch_moving_run_metal(const bloch_moving_run_t *run, char *err_buf, size_t 
             PACK_GF(off_g_r1, g->r1_map, nvox);
             PACK_GF(off_g_r2, g->r2_map, nvox);
             PACK_GF(off_g_conv, g->conv_maps, (size_t)(npools - 1) * nvox);
-            if (P.has_restricted_mask) {
-                memcpy(b_rmask.contents, g->restricted_mask, nvox * sizeof(int32_t));
+        }
+        PACK_GF(off_g_contrast_table, run->contrast_table, contrast_table_elems);
+        #undef PACK_GF
+
+        if (g != NULL && gi_off > 0u) {
+            int32_t *d_gi = (int32_t *)b_grid_i32.contents;
+            if (P.off_gi_restricted != MOV_ABSENT) {
+                memcpy(d_gi + P.off_gi_restricted, g->restricted_mask, nvox * sizeof(int32_t));
+            }
+            if (P.off_gi_contrast_comp != MOV_ABSENT) {
+                memcpy(d_gi + P.off_gi_contrast_comp, g->contrast_compartment_map, nvox * sizeof(int32_t));
             }
         }
-        #undef PACK_GF
 
         /* Pack ops & RF steps */
         MovingMetalOp *d_ops = (MovingMetalOp *)b_ops.contents;
@@ -2086,7 +2196,7 @@ int bloch_moving_run_metal(const bloch_moving_run_t *run, char *err_buf, size_t 
         [enc setBuffer:b_es offset:0 atIndex:10];
         [enc setBuffer:b_pscal offset:0 atIndex:11];
         [enc setBuffer:b_grid offset:0 atIndex:12];
-        [enc setBuffer:b_rmask offset:0 atIndex:13];
+        [enc setBuffer:b_grid_i32 offset:0 atIndex:13];
         [enc setBuffer:b_ops offset:0 atIndex:14];
         [enc setBuffer:b_rfs offset:0 atIndex:15];
         [enc setBuffer:b_pulse offset:0 atIndex:16];

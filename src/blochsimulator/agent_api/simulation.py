@@ -850,6 +850,34 @@ def _check_built(study: Study, simulation_timestep_s=DEFAULT_TIMESTEP_S):
     warnings.extend(more_warnings)
     if timing:
         report["bolus_timing"] = timing
+    try:
+        from ..sequence.rf_aliasing import analyze_rf_aliasing
+
+        rf_alias = analyze_rf_aliasing(
+            study.program,
+            study.phantom,
+            simulation_timestep_s,
+            field_strength_t=study.field_strength_t,
+            nucleus=study.nucleus,
+            sequence_reference_ppm=study.sequence_reference_ppm,
+        )
+    except Exception:  # noqa: BLE001 - optional check
+        rf_alias = None
+    if rf_alias is not None:
+        report["rf_aliasing"] = rf_alias.to_metadata()
+        if rf_alias.has_aliasing:
+            rec_us = (
+                rf_alias.recommended_timestep_s * 1e6
+                if rf_alias.recommended_timestep_s is not None
+                else None
+            )
+            advice = (
+                f"reduce simulation_timestep_s to <= {rec_us:g} us "
+                "(auto-refined at runtime when rf_aliasing='auto')"
+                if rec_us is not None
+                else "reduce simulation_timestep_s"
+            )
+            warnings.append(_finding("simulation_timestep_s", rf_alias.summary, advice))
     if not errors:
         try:
             runtime = estimate_runtime(study, simulation_timestep_s)

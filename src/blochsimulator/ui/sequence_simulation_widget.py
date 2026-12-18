@@ -1519,7 +1519,7 @@ class SequenceSimulationThread(QThread):
             )
         )
 
-    def _timestep_error_metadata(self, main_runtime_s=0.0):
+    def _timestep_error_metadata(self, main_runtime_s=0.0, effective_timestep_s=None):
         """Repeat the sequence at a quarter step and compare.
 
         Static and spectral phantoms use a few probe spins with the phantom's
@@ -1532,10 +1532,17 @@ class SequenceSimulationThread(QThread):
         covers the start of the sequence. The metadata name the source.
         """
 
-        if self.simulation_timestep_s is not None:
+        step_s = (
+            self.simulation_timestep_s
+            if effective_timestep_s is None
+            else effective_timestep_s
+        )
+        if step_s is not None:
             self.stage.emit("Checking the RF time step against a quarter step…")
         if isinstance(self.phantom, DynamicSpectralPhantom):
-            return self._dynamic_timestep_error_metadata(main_runtime_s)
+            return self._dynamic_timestep_error_metadata(
+                main_runtime_s, effective_timestep_s=step_s
+            )
         try:
             inputs = timestep_error_inputs(
                 self.phantom,
@@ -1551,7 +1558,7 @@ class SequenceSimulationThread(QThread):
             )
             estimate = estimate_timestep_error(
                 self.program,
-                self.simulation_timestep_s,
+                step_s,
                 spoiler_mode=self.spoiler_mode,
                 simulator=checker,
                 max_reference_intervals=self._timestep_error_budget(main_runtime_s),
@@ -1564,9 +1571,16 @@ class SequenceSimulationThread(QThread):
             return self._failed_timestep_error("static_probes", exc)
         return estimate.to_metadata()
 
-    def _dynamic_timestep_error_metadata(self, main_runtime_s):
+    def _dynamic_timestep_error_metadata(
+        self, main_runtime_s, effective_timestep_s=None
+    ):
         """Run the dynamic kernel at the step and a quarter step on few voxels."""
 
+        step_s = (
+            self.simulation_timestep_s
+            if effective_timestep_s is None
+            else effective_timestep_s
+        )
         try:
             checker = BlochSimulator(
                 use_parallel=False,
@@ -1577,7 +1591,7 @@ class SequenceSimulationThread(QThread):
             estimate = estimate_dynamic_timestep_error(
                 self.program,
                 self.phantom,
-                self.simulation_timestep_s,
+                step_s,
                 field_strength_t=self.field_strength_t,
                 nucleus=self.nucleus,
                 sequence_reference_ppm=self.sequence_reference_ppm,
@@ -1672,9 +1686,12 @@ class SequenceSimulationThread(QThread):
                 signal_weighting=self.signal_weighting,
             )
             result = apply_receiver_noise(result, self.receiver_noise)
+            effective_dt = result.metadata.get(
+                "simulation_timestep_s", self.simulation_timestep_s
+            )
             if not self._cancel_requested:
                 result.metadata["timestep_error"] = self._timestep_error_metadata(
-                    main_runtime_s
+                    main_runtime_s, effective_timestep_s=effective_dt
                 )
             if not self._cancel_requested:
                 animation = None
@@ -1684,6 +1701,8 @@ class SequenceSimulationThread(QThread):
                         "states in a separate replay…"
                     )
                     replay_kwargs = dict(kwargs)
+                    replay_kwargs["simulation_timestep_s"] = effective_dt
+                    replay_kwargs["rf_aliasing"] = "ignore"
                     replay_kwargs["checkpoints_s"] = tuple(animation_times)
                     if replay_kwargs.get("motion_config") is not None:
                         replay_kwargs["motion_config"] = replace(
@@ -3302,7 +3321,7 @@ class SequenceSimulationWidget(QWidget):
         )
         self.timestep_check_label.hide()
         self.simulation_timestep_us.valueChanged.connect(
-            lambda _value: self._show_timestep_check(None)
+            lambda _value: self._refresh_rf_aliasing_hint()
         )
         sequence_layout.addWidget(self.timestep_check_label, 4, 0, 1, 4)
 
@@ -14528,6 +14547,7 @@ class SequenceSimulationWidget(QWidget):
         self.spectroscopic_acquisition = payload.spectroscopic_acquisition
         self.spiral_acquisition = payload.spiral_acquisition
         self.acquisition_note = payload.acquisition_note
+        self._refresh_rf_aliasing_hint()
 
     def complete_result_acquisition(self, result):
         """Attach the current program's layout to a result saved without one.
@@ -18700,7 +18720,10 @@ class SequenceSimulationWidget(QWidget):
         self._reset_run_controls(completed=True, elapsed_s=elapsed_s)
         self.export_button.setEnabled(True)
         self._status_update(self._execution_completion_message(result.metadata))
-        self._show_timestep_check(result.metadata.get("timestep_error"))
+        self._show_timestep_check(
+            result.metadata.get("timestep_error"),
+            rf_aliasing=result.metadata.get("rf_aliasing_check"),
+        )
         self._set_sequence_cursor(1.0)
         self._configure_frame_selector()
         self._configure_spectroscopy_selectors()
@@ -18883,6 +18906,12 @@ class SequenceSimulationWidget(QWidget):
         for key, reason in dict(detection_errors or {}).items():
             details.append(f"{str(key).replace('_', ' ')} detection failed: {reason}")
 
+        rf_alias_note = SequenceSimulationWidget._rf_aliasing_note(
+            metadata.get("rf_aliasing_check")
+        )
+        if rf_alias_note:
+            details.append(rf_alias_note)
+
         timestep_note = SequenceSimulationWidget._timestep_error_note(
             metadata.get("timestep_error")
         )
@@ -18893,12 +18922,78 @@ class SequenceSimulationWidget(QWidget):
             message += "; " + "; ".join(details)
         return message
 
-    def _show_timestep_check(self, check):
+    def _refresh_rf_aliasing_hint(self):
+        """Show an immediate pre-run RF-aliasing warning when step is too coarse."""
+        if getattr(self, "program", None) is None:
+            self._show_timestep_check(None)
+            return
+        phantom = getattr(self, "phantom", None)
+        if phantom is None and hasattr(self, "_selected_designed_phantom"):
+            try:
+                phantom = self._selected_designed_phantom()
+            except Exception:
+                phantom = None
+        if phantom is None:
+            self._show_timestep_check(None)
+            return
+        try:
+            from ..sequence.rf_aliasing import analyze_rf_aliasing
+
+            report = analyze_rf_aliasing(
+                self.program,
+                phantom,
+                self.simulation_timestep_us.value() * 1e-6,
+                field_strength_t=self.field_strength_t.value(),
+                nucleus=self.nucleus.currentText(),
+                sequence_reference_ppm=self.sequence_reference_ppm.value(),
+            )
+        except Exception:
+            self._show_timestep_check(None)
+            return
+        if report.has_aliasing and report.recommended_timestep_s is not None:
+            rec_us = 1e6 * float(report.recommended_timestep_s)
+            text = (
+                f"RF aliasing risk: {report.summary} "
+                f"Will auto-refine to {rec_us:g} µs when running."
+            )
+            self.timestep_check_label.setText(text)
+            set_tone(self.timestep_check_label, "warning")
+            self.timestep_check_label.setVisible(True)
+        else:
+            self._show_timestep_check(None)
+
+    @staticmethod
+    def _rf_aliasing_note(rf_aliasing):
+        if not isinstance(rf_aliasing, dict):
+            return ""
+        if rf_aliasing.get("was_refined"):
+            req = rf_aliasing.get("requested_timestep_s")
+            eff = rf_aliasing.get("effective_timestep_s")
+            if eff is not None:
+                req_str = "native raster" if req is None else f"{1e6 * float(req):g} µs"
+                return (
+                    f"RF time step auto-refined {req_str} → "
+                    f"{1e6 * float(eff):g} µs (anti-aliasing)"
+                )
+        elif rf_aliasing.get("has_aliasing"):
+            return str(rf_aliasing.get("summary") or "RF aliasing detected")
+        return ""
+
+    def _show_timestep_check(self, check, rf_aliasing=None):
         """Show the last run's time-step check below the time-step field."""
 
         label = self.timestep_check_label
         text = ""
         tone = "muted"
+        alias_prefix = self._rf_aliasing_note(rf_aliasing)
+        if alias_prefix:
+            tone = (
+                "warning"
+                if not (
+                    isinstance(rf_aliasing, dict) and rf_aliasing.get("was_refined")
+                )
+                else "muted"
+            )
         if isinstance(check, dict):
             status = check.get("status")
             error = check.get("max_vector_error")
@@ -18933,6 +19028,8 @@ class SequenceSimulationWidget(QWidget):
                     tone = "warning"
                 else:
                     text += "."
+        if alias_prefix:
+            text = f"{alias_prefix}. {text}" if text else f"{alias_prefix}."
         label.setText(text)
         set_tone(label, tone)
         label.setVisible(bool(text))

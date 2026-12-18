@@ -6527,6 +6527,24 @@ def _run_dynamic_sequence(program, phantom: DynamicSpectralPhantom, kwargs):
         else:
             effective_motion = getattr(phantom, "motion", None)
 
+    from .sequence.rf_aliasing import resolve_rf_timestep
+
+    rf_aliasing_policy = kwargs.get("rf_aliasing", "auto")
+    requested_sim_dt = kwargs.get(
+        "simulation_timestep_s", DEFAULT_SIMULATION_TIMESTEP_S
+    )
+    effective_sim_dt, rf_aliasing_report = resolve_rf_timestep(
+        program,
+        phantom,
+        requested_sim_dt,
+        policy=rf_aliasing_policy,
+        motion=effective_motion,
+        field_strength_t=kwargs.get("field_strength_t"),
+        nucleus=kwargs.get("nucleus"),
+        sequence_reference_ppm=kwargs.get("sequence_reference_ppm"),
+        status_callback=kwargs.get("status_callback"),
+    )
+
     if effective_motion is not None:
         from .motion import coerce_motion
 
@@ -6535,14 +6553,22 @@ def _run_dynamic_sequence(program, phantom: DynamicSpectralPhantom, kwargs):
             from .sequence import SequenceCompiler
             from .sequence.moving_runner import run_moving_dynamic_backend
 
-            sim_dt = kwargs.get("simulation_timestep_s", DEFAULT_SIMULATION_TIMESTEP_S)
             checkpoints_s = kwargs.get("checkpoints_s", ())
             status_cb = kwargs.get("status_callback")
+            extra_boundaries_s = ()
+            if getattr(phantom, "contrast_relaxation", None) is not None:
+                extra_boundaries_s = phantom.contrast_relaxation.breakpoints_s(
+                    program.duration_s,
+                    timeline_offset_s=-float(
+                        getattr(phantom, "kinetics_time_offset_s", 0.0)
+                    ),
+                )
             compile_started = perf_counter()
             compiled = SequenceCompiler().compile(
                 program,
                 checkpoints_s=checkpoints_s,
-                simulation_timestep_s=sim_dt,
+                extra_boundaries_s=extra_boundaries_s,
+                simulation_timestep_s=effective_sim_dt,
                 status_callback=status_cb,
             )
             seq_compile_s = perf_counter() - compile_started
@@ -6550,7 +6576,7 @@ def _run_dynamic_sequence(program, phantom: DynamicSpectralPhantom, kwargs):
             num_threads = int(kwargs.get("num_threads") or 1)
             if kwargs.get("use_parallel", True) and kwargs.get("num_threads") is None:
                 num_threads = max(1, os.cpu_count() or 1)
-            return run_moving_dynamic_backend(
+            mov_result = run_moving_dynamic_backend(
                 program,
                 compiled,
                 phantom,
@@ -6567,10 +6593,17 @@ def _run_dynamic_sequence(program, phantom: DynamicSpectralPhantom, kwargs):
                 cancel_callback=kwargs.get("cancel_callback"),
                 status_callback=status_cb,
             )
+            mov_result.metadata["simulation_timestep_s"] = effective_sim_dt
+            mov_result.metadata["requested_simulation_timestep_s"] = requested_sim_dt
+            mov_result.metadata["rf_aliasing_check"] = rf_aliasing_report.to_metadata()
+            return mov_result
 
     clean_kwargs = {
-        k: v for k, v in kwargs.items() if k not in {"motion", "motion_config"}
+        k: v
+        for k, v in kwargs.items()
+        if k not in {"motion", "motion_config", "rf_aliasing"}
     }
+    clean_kwargs["simulation_timestep_s"] = effective_sim_dt
     result = _run_dynamic_sequence_passes(
         program, phantom, {**clean_kwargs, "sequence_kernel": internal}
     )
@@ -6580,6 +6613,9 @@ def _run_dynamic_sequence(program, phantom: DynamicSpectralPhantom, kwargs):
     metadata["sequence_kernel"] = public_dynamic_kernel(path)
     metadata["requested_sequence_kernel"] = str(requested)
     metadata["requested_dynamic_kernel_path"] = internal
+    metadata["simulation_timestep_s"] = effective_sim_dt
+    metadata["requested_simulation_timestep_s"] = requested_sim_dt
+    metadata["rf_aliasing_check"] = rf_aliasing_report.to_metadata()
     if metadata.get("contrast_kernel_fallback_from"):
         metadata["contrast_kernel_fallback_from"] = public_dynamic_kernel(
             metadata["contrast_kernel_fallback_from"]

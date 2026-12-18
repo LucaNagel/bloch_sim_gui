@@ -100,6 +100,7 @@ typedef struct {
     const double *r2_map;          /* 3D R2 map (1/s) for single-pool spatial sampling */
     const double *conv_maps;       /* (npools-1, nx*ny*nz) precursor->product rates (1/s) */
     const int32_t *restricted_mask;/* 3D compartment mask for restricted diffusion, or NULL */
+    const int32_t *contrast_compartment_map; /* 3D contrast compartment (-1 or 0..C-1), or NULL */
 } bloch_moving_grid_t;
 
 /* Motion model parameters */
@@ -249,6 +250,16 @@ typedef struct {
     /* Grid and motion descriptors */
     const bloch_moving_grid_t *grid;
     const bloch_moving_motion_t *motion;
+
+    /* Optional time-dependent DCE contrast relaxation (dR1, dR2 in 1/s) */
+    int32_t contrast_n_epochs;
+    int32_t contrast_n_compartments;
+    int32_t contrast_epoch0;
+    int32_t contrast_arterial_comp;  /* >=0 maps arterial VESSEL & CAPILLARY directly */
+    int32_t contrast_venous_comp;    /* >=0 maps venous VESSEL directly */
+    double contrast_t_offset_s;      /* kinetics_time_offset_s: t_kin = t_seq + offset */
+    double contrast_step_s;          /* epoch duration (s) */
+    const double *contrast_table;    /* (n_epochs, n_compartments, 2) [dR1, dR2], or NULL */
 
     int32_t num_threads;
     double *gpu_seconds_out;

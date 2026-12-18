@@ -1244,6 +1244,46 @@ def run_moving_dynamic_backend(
 
     _populate_diffusion_grid(grid_dict, motion.diffusion, shape3)
 
+    # Time- and compartment-dependent DCE contrast relaxation (1H Gd-DOTA, etc.)
+    contrast_active = False
+    contrast_n_epochs = 0
+    contrast_n_compartments = 0
+    contrast_epoch0 = 0
+    contrast_arterial_comp = -1
+    contrast_venous_comp = -1
+    contrast_t_offset_s = 0.0
+    contrast_step_s = 0.0
+    contrast_table = None
+    contrast_obj = getattr(phantom, "contrast_relaxation", None)
+    if contrast_obj is not None:
+        cmap = np.ascontiguousarray(
+            contrast_obj.compartment_map, dtype=np.int32
+        ).reshape(shape3)
+        t_offset = float(getattr(phantom, "kinetics_time_offset_s", 0.0))
+        step_s = float(contrast_obj.step_s)
+        dur_s = float(compiled.duration_s)
+        ep0 = int(np.floor((0.0 + t_offset) / step_s))
+        ep1 = int(np.floor((dur_s + t_offset) / step_s))
+        epochs = np.arange(ep0, ep1 + 1, dtype=np.float64)
+        table = np.ascontiguousarray(
+            contrast_obj.rates_at((epochs + 0.5) * step_s), dtype=np.float64
+        )
+        if np.any(cmap >= 0) and table.size > 0 and np.any(table != 0.0):
+            contrast_active = True
+            contrast_n_epochs = int(table.shape[0])
+            contrast_n_compartments = int(table.shape[1])
+            contrast_epoch0 = int(ep0)
+            contrast_t_offset_s = t_offset
+            contrast_step_s = step_s
+            contrast_table = table
+            grid_dict["contrast_compartment_map"] = cmap
+            for idx, cname in enumerate(getattr(contrast_obj, "compartment_names", ())):
+                low = str(cname).strip().lower()
+                if contrast_arterial_comp < 0 and "arterial" in low:
+                    contrast_arterial_comp = int(idx)
+                elif contrast_venous_comp < 0 and "venous" in low:
+                    contrast_venous_comp = int(idx)
+
     # Resolve vascular blood pool index (default 0, or matching blood_pool_name / "Blood water")
     vascular = motion.vascular
     blood_pool_idx = 0
@@ -1688,6 +1728,14 @@ def run_moving_dynamic_backend(
                 "final_phys_px": fin_px,
                 "final_phys_py": fin_py,
                 "final_phys_pz": fin_pz,
+                "contrast_n_epochs": contrast_n_epochs,
+                "contrast_n_compartments": contrast_n_compartments,
+                "contrast_epoch0": contrast_epoch0,
+                "contrast_arterial_comp": contrast_arterial_comp,
+                "contrast_venous_comp": contrast_venous_comp,
+                "contrast_t_offset_s": contrast_t_offset_s,
+                "contrast_step_s": contrast_step_s,
+                "contrast_table": contrast_table,
                 "grid": run_grid_dict,
                 "motion": motion_dict,
             }
@@ -1919,6 +1967,17 @@ def run_moving_dynamic_backend(
         "moving_kernel_s": float(kernel_total_s),
         "moving_chunks": int(chunks_executed),
         "disjoint_single_pool_fast_path": bool(can_use_disjoint_single_pool),
+        "contrast_relaxation_active": bool(contrast_active),
+        "contrast_n_epochs": int(contrast_n_epochs),
+        "contrast_n_compartments": int(contrast_n_compartments),
+        "contrast_vascular_mapping": (
+            "arterial_venous_edge"
+            if (
+                contrast_active
+                and (contrast_arterial_comp >= 0 or contrast_venous_comp >= 0)
+            )
+            else ("spatial_voxel" if contrast_active else "disabled")
+        ),
         "final_pool_concentration": final_conc_grid,
         "checkpoint_pool_concentration": ckpt_conc_grid if n_checkpoints > 0 else None,
         "breathing_model": (

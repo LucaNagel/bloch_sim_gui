@@ -83,6 +83,7 @@ cdef extern from "bloch_moving.h":
         const double *r2_map
         const double *conv_maps
         const int32_t *restricted_mask
+        const int32_t *contrast_compartment_map
 
     ctypedef struct bloch_moving_motion_t:
         uint32_t motion_flags
@@ -192,6 +193,14 @@ cdef extern from "bloch_moving.h":
         double *final_phys_pz
         const bloch_moving_grid_t *grid
         const bloch_moving_motion_t *motion
+        int32_t contrast_n_epochs
+        int32_t contrast_n_compartments
+        int32_t contrast_epoch0
+        int32_t contrast_arterial_comp
+        int32_t contrast_venous_comp
+        double contrast_t_offset_s
+        double contrast_step_s
+        const double *contrast_table
         int32_t num_threads
         double *gpu_seconds_out
 
@@ -386,6 +395,15 @@ cdef void _populate_moving_run(
     run.final_phys_py = _opt_f64_rw(refs, "final_phys_py", payload.get("final_phys_py"))
     run.final_phys_pz = _opt_f64_rw(refs, "final_phys_pz", payload.get("final_phys_pz"))
 
+    run.contrast_n_epochs = <int32_t>payload.get("contrast_n_epochs", 0)
+    run.contrast_n_compartments = <int32_t>payload.get("contrast_n_compartments", 0)
+    run.contrast_epoch0 = <int32_t>payload.get("contrast_epoch0", 0)
+    run.contrast_arterial_comp = <int32_t>payload.get("contrast_arterial_comp", -1)
+    run.contrast_venous_comp = <int32_t>payload.get("contrast_venous_comp", -1)
+    run.contrast_t_offset_s = <double>payload.get("contrast_t_offset_s", 0.0)
+    run.contrast_step_s = <double>payload.get("contrast_step_s", 0.0)
+    run.contrast_table = _opt_f64(refs, "contrast_table", payload.get("contrast_table"))
+
     # Grid descriptor
     gdict = payload.get("grid")
     if gdict is not None:
@@ -415,6 +433,9 @@ cdef void _populate_moving_run(
         grid.r2_map = _opt_f64(refs, "g_r2_map", gdict.get("r2_map"))
         grid.conv_maps = _opt_f64(refs, "g_conv_maps", gdict.get("conv_maps"))
         grid.restricted_mask = _opt_i32(refs, "g_restricted_mask", gdict.get("restricted_mask"))
+        grid.contrast_compartment_map = _opt_i32(
+            refs, "g_contrast_compartment_map", gdict.get("contrast_compartment_map")
+        )
         run.grid = grid
     else:
         run.grid = NULL

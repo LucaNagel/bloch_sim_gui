@@ -325,6 +325,7 @@ def run_timestep_convergence(
             checkpoints_s=checkpoints,
             chunk_voxels=probes.n_spins,
             simulation_timestep_s=timestep_s,
+            rf_aliasing="ignore",
             _static_spin_major=_static_spin_major,
         )
         runtime_s = perf_counter() - start
@@ -547,6 +548,7 @@ def estimate_timestep_error(
                 simulation_timestep_s=timestep_s,
                 spoiler_mode=spoiler_mode,
                 cancel_callback=cancel_callback,
+                rf_aliasing="ignore",
                 _static_spin_major=_static_spin_major,
             )
         )
@@ -869,7 +871,11 @@ def estimate_dynamic_timestep_error(
         options["spin_sampling"] = spin_sampling
     candidate, gold = (
         simulator.simulate_dynamic_sequence(
-            checked, phantom, simulation_timestep_s=timestep_s, **options
+            checked,
+            phantom,
+            simulation_timestep_s=timestep_s,
+            rf_aliasing="ignore",
+            **options,
         )
         for timestep_s in (step, reference)
     )

@@ -2105,6 +2105,7 @@ class BlochSimulator:
         checkpoint_dtype=None,
         motion=None,
         motion_config=None,
+        rf_aliasing: str = "auto",
         _static_spin_major: Optional[bool] = None,
     ):
         """Simulate independent Lorentzian spectral components and sum signals.
@@ -2129,6 +2130,7 @@ class BlochSimulator:
         (``None``: production only) forces the executor on or off.
         """
         from .sequence import SequenceSimulationResult
+        from .sequence.rf_aliasing import resolve_rf_timestep
         from .spectral_phantom import SpectralPhantom
 
         if not isinstance(phantom, SpectralPhantom):
@@ -2143,6 +2145,18 @@ class BlochSimulator:
             phantom.spectral_reference_ppm
             if sequence_reference_ppm is None
             else float(sequence_reference_ppm)
+        )
+        requested_timestep_s = simulation_timestep_s
+        effective_timestep_s, rf_aliasing_report = resolve_rf_timestep(
+            program,
+            phantom,
+            simulation_timestep_s,
+            policy=rf_aliasing,
+            motion=motion,
+            field_strength_t=effective_field,
+            nucleus=effective_nucleus,
+            sequence_reference_ppm=effective_reference_ppm,
+            status_callback=status_callback,
         )
         components = phantom.to_component_phantoms(
             effective_field,
@@ -2172,7 +2186,7 @@ class BlochSimulator:
                 kernel=selected_kernel,
                 signal_weighting=signal_weighting,
                 checkpoints_s=checkpoints_s,
-                simulation_timestep_s=simulation_timestep_s,
+                simulation_timestep_s=effective_timestep_s,
                 spin_sampling=spin_sampling,
                 spoiler_mode=spoiler_mode,
                 checkpoint_dtype=(
@@ -2244,13 +2258,14 @@ class BlochSimulator:
                 ),
                 cancel_callback=cancel_callback,
                 status_callback=component_status,
-                simulation_timestep_s=simulation_timestep_s,
+                simulation_timestep_s=effective_timestep_s,
                 sequence_kernel=sequence_kernel,
                 spin_sampling=spin_sampling,
                 spoiler_mode=spoiler_mode,
                 checkpoint_dtype=checkpoint_dtype,
                 motion=motion,
                 motion_config=motion_config,
+                rf_aliasing="ignore",
                 _static_spin_major_output=(
                     None
                     if static_outputs is None
@@ -2323,6 +2338,9 @@ class BlochSimulator:
                 "spectral_window_center_ppm": phantom.spectral_window_center_ppm,
                 "spectral_bandwidth_ppm": phantom.spectral_bandwidth_ppm,
                 "spectral_points": phantom.spectral_points,
+                "simulation_timestep_s": effective_timestep_s,
+                "requested_simulation_timestep_s": requested_timestep_s,
+                "rf_aliasing_check": rf_aliasing_report.to_metadata(),
             }
         )
         return SequenceSimulationResult(
@@ -2543,6 +2561,7 @@ class BlochSimulator:
         precision: Optional[str] = None,
         motion=None,
         motion_config=None,
+        rf_aliasing: str = "auto",
         _static_spin_major: Optional[bool] = None,
         _static_spin_major_output=None,
     ):
@@ -2628,12 +2647,23 @@ class BlochSimulator:
             )
 
         from time import perf_counter
+        from .sequence.rf_aliasing import resolve_rf_timestep
+
+        requested_timestep_s = simulation_timestep_s
+        effective_timestep_s, rf_aliasing_report = resolve_rf_timestep(
+            program,
+            phantom,
+            simulation_timestep_s,
+            policy="ignore" if _static_spin_major_output is not None else rf_aliasing,
+            motion=active_motion,
+            status_callback=status_callback,
+        )
 
         compile_started = perf_counter()
         compiled = SequenceCompiler().compile(
             program,
             checkpoints_s=checkpoints_s,
-            simulation_timestep_s=simulation_timestep_s,
+            simulation_timestep_s=effective_timestep_s,
             status_callback=status_callback,
         )
         sequence_compile_s = perf_counter() - compile_started
@@ -2763,7 +2793,7 @@ class BlochSimulator:
                 signal_weighting=signal_weighting,
                 equilibrium_mz=equilibrium_mz,
                 checkpoints_s=checkpoints_s,
-                simulation_timestep_s=simulation_timestep_s,
+                simulation_timestep_s=effective_timestep_s,
                 spin_sampling=spin_sampling,
                 spoiler_mode=spoiler_mode,
                 checkpoint_dtype=checkpoint_dtype,
@@ -3073,7 +3103,9 @@ class BlochSimulator:
                 "n_rx_coils": n_rx_coils,
                 "chunk_voxels": chunk_voxels,
                 "chunk_spins": chunk_voxels * spins_per_voxel,
-                "simulation_timestep_s": simulation_timestep_s,
+                "simulation_timestep_s": effective_timestep_s,
+                "requested_simulation_timestep_s": requested_timestep_s,
+                "rf_aliasing_check": rf_aliasing_report.to_metadata(),
                 "signal_weighting": signal_weighting,
                 "sequence_kernel": selected_kernel,
                 "requested_sequence_kernel": str(requested_kernel),
