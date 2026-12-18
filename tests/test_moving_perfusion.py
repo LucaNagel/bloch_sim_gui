@@ -248,32 +248,67 @@ def test_rf_tagging_saturates_downstream_kidneys(kernel):
     )
 
 
+def _nrmse(a: np.ndarray, b: np.ndarray) -> float:
+    return float(np.linalg.norm(a - b) / np.linalg.norm(b))
+
+
 @pytest.mark.skipif(not HAS_METAL, reason="Apple Metal GPU unavailable")
 def test_multipool_metabolism_cpu_vs_metal_parity():
-    """Pyruvate -> Lactate (kidney) & Alanine (liver): CPU Float64 vs Metal GPU agreement."""
-    cfg = _small_mouse_config(
-        injection_duration_s=0.5,
-        circulation_delay_s=0.5,
-        left_cortex_kpl_s_inv=0.25,
-        right_cortex_kpl_s_inv=0.25,
-        liver_kpa_s_inv=0.20,
-        lagrangian_num_particles=12_000,
-        lagrangian_velocity_profile="poiseuille",
-        lagrangian_motion_timestep_s=5e-3,
-    )
-    phantom = cfg.build()
-    prog = _multi_readout_program(np.linspace(0.5, 4.0, 8), flip_deg=15.0)
+    """Pyruvate -> Lactate (kidney) & Alanine (liver): CPU Float64 vs Metal GPU agreement.
 
-    res_cpu = simulate_dynamic_sequence(
-        prog, phantom, sequence_kernel="production", checkpoints_s=(2.0, 4.0)
-    )
-    res_gpu = simulate_dynamic_sequence(
-        prog, phantom, sequence_kernel="metal", checkpoints_s=(2.0, 4.0)
-    )
+    Both backends draw the same Philox random numbers, but the counter is keyed
+    on the time step.  Metal advances the vessel arc length in float32, so a
+    particle can reach a junction one substep earlier or later than on the CPU,
+    draw different numbers and take another (equally likely) branch.  The
+    fraction of such particles grows with run length (about 0.7 % for a 3 s
+    3D bSSFP with 80k particles), and their contribution to a per-pool signal
+    scales like Monte Carlo noise, not like a float32 rounding error.  A fixed
+    per-pool tolerance therefore fails on realistic runs even though both
+    backends are statistically equivalent.  The test checks instead:
+
+    1. Particles that followed the same route agree to float32 precision in
+       magnetization and concentration (Bloch and kinetics parity).
+    2. Route divergence stays rare.
+    3. The ensemble signal difference is small compared with the seed-to-seed
+       Monte Carlo noise of the same simulation.
+    """
+    seed0 = 42
+    noise_seeds = (43, 44, 45, 46)
+
+    def build(seed: int) -> MousePerfusionPhantom:
+        return _small_mouse_config(
+            injection_duration_s=0.5,
+            circulation_delay_s=0.5,
+            left_cortex_kpl_s_inv=0.25,
+            right_cortex_kpl_s_inv=0.25,
+            liver_kpa_s_inv=0.20,
+            lagrangian_num_particles=12_000,
+            lagrangian_velocity_profile="poiseuille",
+            # 2 ms motion steps make route divergence occur in this short run.
+            lagrangian_motion_timestep_s=2e-3,
+            lagrangian_seed=seed,
+        ).build()
+
+    def run(phantom, kernel: str, *, snapshots: bool = False):
+        return simulate_dynamic_sequence(
+            prog,
+            phantom,
+            sequence_kernel=kernel,
+            checkpoints_s=(2.0, 4.0),
+            motion_config=phantom.build_moving_config(
+                return_particle_snapshots=snapshots
+            ),
+        )
+
+    prog = _multi_readout_program(np.linspace(0.5, 4.0, 8), flip_deg=15.0)
+    phantom = build(seed0)
+    res_cpu = run(phantom, "production", snapshots=True)
+    res_gpu = run(phantom, "metal", snapshots=True)
 
     assert res_gpu.metadata["transport_solver"] == "lagrangian_moving_spins"
     assert res_gpu.metadata["sequence_kernel"] == "metal"
     assert len(res_gpu.pool_names) == 3  # Pyruvate, Lactate, Alanine
+    assert res_cpu.pool_names == res_gpu.pool_names
 
     # Verify metabolic products actually formed
     lac_sig = np.linalg.norm(res_gpu.species_signal[1])
@@ -281,21 +316,56 @@ def test_multipool_metabolism_cpu_vs_metal_parity():
     assert lac_sig > 0.0, "Expected Lactate signal in kidneys"
     assert ala_sig > 0.0, "Expected Alanine signal in liver"
 
-    # Verify Metal vs Float64 CPU agreement across total and per-pool signals
-    nrmse_total = np.linalg.norm(res_gpu.signal - res_cpu.signal) / np.linalg.norm(
-        res_cpu.signal
-    )
-    assert nrmse_total < 1e-3, f"Total signal NRMSE={nrmse_total:.3e}"
-    for p_idx, pname in enumerate(res_cpu.pool_names):
-        denom = np.linalg.norm(res_cpu.species_signal[p_idx])
-        if denom > 0:
-            err_p = (
-                np.linalg.norm(
-                    res_gpu.species_signal[p_idx] - res_cpu.species_signal[p_idx]
+    # 1 + 2: per-particle parity on routes that did not diverge
+    snap_cpu = res_cpu.metadata["particle_snapshot"]
+    snap_gpu = res_gpu.metadata["particle_snapshot"]
+    for si, t_snap in enumerate(snap_cpu.times_s):
+        dpos = np.linalg.norm(
+            snap_gpu.positions_m[si] - snap_cpu.positions_m[si], axis=1
+        )
+        same_route = dpos < 1e-6
+        assert np.mean(same_route) > 0.99, (
+            f"t={t_snap:.2f} s: only {np.mean(same_route):.4f} of the particles "
+            "followed the same route on CPU and Metal"
+        )
+        for p_idx, pname in enumerate(res_cpu.pool_names):
+            m_cpu = snap_cpu.magnetization[si, p_idx][same_route]
+            m_gpu = snap_gpu.magnetization[si, p_idx][same_route]
+            if np.linalg.norm(m_cpu) > 0.0:
+                err_m = _nrmse(m_gpu, m_cpu)
+                assert err_m < 1e-5, (
+                    f"t={t_snap:.2f} s, pool {pname}: same-route particle "
+                    f"magnetization NRMSE={err_m:.3e}"
                 )
-                / denom
-            )
-            assert err_p < 2e-3, f"Pool {pname} NRMSE={err_p:.3e}"
+            c_cpu = snap_cpu.concentration[si, p_idx][same_route]
+            c_gpu = snap_gpu.concentration[si, p_idx][same_route]
+            if np.linalg.norm(c_cpu) > 0.0:
+                err_c = _nrmse(c_gpu, c_cpu)
+                assert err_c < 1e-5, (
+                    f"t={t_snap:.2f} s, pool {pname}: same-route particle "
+                    f"concentration NRMSE={err_c:.3e}"
+                )
+
+    # 3: ensemble signals against the seed-to-seed Monte Carlo noise.  The
+    # noise is the median over several Metal seeds (Metal and CPU noise agree).
+    noise_runs = [run(build(seed), "metal") for seed in noise_seeds]
+    max_noise_fraction = 0.2
+    noise_total = np.median([_nrmse(r.signal, res_gpu.signal) for r in noise_runs])
+    err_total = _nrmse(res_gpu.signal, res_cpu.signal)
+    assert (
+        err_total < max_noise_fraction * noise_total
+    ), f"Total signal NRMSE={err_total:.3e} vs seed noise {noise_total:.3e}"
+    for p_idx, pname in enumerate(res_cpu.pool_names):
+        noise_p = np.median(
+            [
+                _nrmse(r.species_signal[p_idx], res_gpu.species_signal[p_idx])
+                for r in noise_runs
+            ]
+        )
+        err_p = _nrmse(res_gpu.species_signal[p_idx], res_cpu.species_signal[p_idx])
+        assert (
+            err_p < max_noise_fraction * noise_p
+        ), f"Pool {pname} NRMSE={err_p:.3e} vs seed noise {noise_p:.3e}"
 
 
 def test_mouse_config_roundtrip_and_active_breathing_metadata():

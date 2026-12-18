@@ -178,6 +178,7 @@ def test_sequence_tab_order_and_log_shares_application_history(qt_application):
         "Sequence",
         "Setup",
         "Reconstruction Explorer",
+        "Diffusion / ASL",
         "Spin Probe",
         "Signal",
         "Spatial Magnetization",
