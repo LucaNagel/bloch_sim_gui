@@ -403,6 +403,7 @@ class MousePerfusionConfig:
     lagrangian_velocity_profile: str = "poiseuille"
     lagrangian_recirculation: bool = True
     lagrangian_motion_timestep_s: float = 1e-3
+    lagrangian_idle_motion_timestep_s: Optional[float] = None
     lagrangian_seed: int = 42
 
     @property
@@ -636,6 +637,18 @@ class MousePerfusionConfig:
             or self.lagrangian_motion_timestep_s <= 0.0
         ):
             raise ValueError("lagrangian_motion_timestep_s must be positive and finite")
+        if self.lagrangian_idle_motion_timestep_s is not None:
+            self.lagrangian_idle_motion_timestep_s = float(
+                self.lagrangian_idle_motion_timestep_s
+            )
+            if (
+                not np.isfinite(self.lagrangian_idle_motion_timestep_s)
+                or self.lagrangian_idle_motion_timestep_s
+                < self.lagrangian_motion_timestep_s
+            ):
+                raise ValueError(
+                    "lagrangian_idle_motion_timestep_s must be finite and >= lagrangian_motion_timestep_s"
+                )
         self.lagrangian_seed = int(self.lagrangian_seed) & 0xFFFFFFFF
 
     @property
@@ -735,6 +748,9 @@ class MousePerfusionConfig:
         restored.setdefault("lagrangian_recirculation", cls.lagrangian_recirculation)
         restored.setdefault(
             "lagrangian_motion_timestep_s", cls.lagrangian_motion_timestep_s
+        )
+        restored.setdefault(
+            "lagrangian_idle_motion_timestep_s", cls.lagrangian_idle_motion_timestep_s
         )
         restored.setdefault("lagrangian_seed", cls.lagrangian_seed)
         config = cls(**restored)
@@ -2688,6 +2704,7 @@ class MousePerfusionPhantom(DynamicSpectralPhantom):
 
         return MovingSpinConfig(
             motion_timestep_s=float(self.config.lagrangian_motion_timestep_s),
+            idle_motion_timestep_s=self.config.lagrangian_idle_motion_timestep_s,
             seed=int(self.config.lagrangian_seed),
             return_particle_snapshots=bool(return_particle_snapshots),
             num_particles=int(self.config.lagrangian_num_particles),
@@ -2923,6 +2940,19 @@ class MousePerfusionPhantom(DynamicSpectralPhantom):
             else None
         )
 
+        is_tissue_water = uses_tissue_water(cfg.nucleus)
+        prefill_blood_amount = None
+        blood_pool_name = None
+        if is_tissue_water and "Blood water" in self.initial_concentration_maps:
+            blood_pool_name = "Blood water"
+            bmap = (
+                self.initial_spin_density_maps["Blood water"]
+                if self.initial_spin_density_maps is not None
+                and "Blood water" in self.initial_spin_density_maps
+                else self.initial_concentration_maps["Blood water"]
+            )
+            prefill_blood_amount = float(np.sum(bmap) * self.voxel_volume_m3)
+
         vascular = VascularPerfusionMotion(
             seg_p0=np.asarray(seg_p0, dtype=np.float64),
             seg_dir=np.asarray(seg_dir, dtype=np.float64),
@@ -2968,6 +2998,11 @@ class MousePerfusionPhantom(DynamicSpectralPhantom):
             velocity_profile=cfg.lagrangian_velocity_profile,
             recirculation=bool(cfg.lagrangian_recirculation),
             num_particles=int(cfg.lagrangian_num_particles),
+            include_stationary_tissue=bool(is_tissue_water),
+            prefill_vessels=bool(is_tissue_water),
+            blood_pool_name=blood_pool_name,
+            prefill_blood_amount=prefill_blood_amount,
+            stationary_exclude_vessels=bool(is_tissue_water),
             timeline_offset_s=-float(self.kinetics_time_offset_s),
         )
         return CompositeMotion(

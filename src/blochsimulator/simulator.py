@@ -2605,11 +2605,20 @@ class BlochSimulator:
         if not isinstance(phantom, Phantom):
             raise TypeError(f"phantom must be Phantom, got {type(phantom)}")
 
+        from .motion import coerce_motion
+
+        active_motion = coerce_motion(
+            motion if motion is not None else getattr(phantom, "motion", None)
+        )
+        motion_active_flag = bool(active_motion is not None and active_motion.is_active)
+
         spoiler_mode = str(spoiler_mode).strip().lower()
         if spoiler_mode not in {"ideal", "gradient"}:
             raise ValueError("spoiler_mode must be 'ideal' or 'gradient'")
         sampling = coerce_spin_sampling(
-            spin_sampling if spoiler_mode == "gradient" else None
+            spin_sampling
+            if (spoiler_mode == "gradient" or motion_active_flag)
+            else None
         )
         sampling.validate_phantom_dimensions(phantom.ndim)
         if sampling.enabled and phantom.has_explicit_positions:
@@ -2699,11 +2708,6 @@ class BlochSimulator:
         longitudinal_equilibrium = "thermal" if equilibrium_active is None else "custom"
         static_output = None
         static_metadata = {}
-        from .motion import coerce_motion
-
-        active_motion = coerce_motion(
-            motion if motion is not None else getattr(phantom, "motion", None)
-        )
         if _static_spin_major_output is not None:
             # One component of a spectral spin-major run.
             static_output, static_metadata = _static_spin_major_output

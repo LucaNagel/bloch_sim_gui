@@ -98,6 +98,60 @@ def _mouse_phantom_is_lagrangian(phantom) -> bool:
     )
 
 
+FLOW_PROFILE_TOOLTIP = (
+    "Velocity distribution across the circular vessel cross-section.\n"
+    "• Poiseuille (laminar parabolic): center velocity is 2× mean velocity "
+    "and slows near the vessel wall (realistic flow dephasing and bolus dispersion).\n"
+    "• Plug (uniform velocity): all spins across the lumen move at the same speed."
+)
+
+
+def _phantom_temperature_c(phantom) -> Optional[float]:
+    """Return phantom temperature in Celsius if available, else None."""
+    if phantom is None:
+        return None
+    temp_k = None
+    cfg = getattr(phantom, "config", None)
+    if cfg is not None and hasattr(cfg, "temperature_k"):
+        temp_k = getattr(cfg, "temperature_k")
+    if temp_k is None:
+        meta = getattr(phantom, "metadata", None)
+        if isinstance(meta, dict) and "temperature_k" in meta:
+            temp_k = meta.get("temperature_k")
+    if temp_k is None:
+        return None
+    try:
+        val = float(temp_k)
+    except (TypeError, ValueError):
+        return None
+    return val - 273.15 if np.isfinite(val) else None
+
+
+def _mouse_stationary_tissue_count(phantom) -> int:
+    """Return number of active stationary tissue voxels for 1H mouse phantoms, else 0."""
+    if not _is_mouse_phantom(phantom):
+        return 0
+    try:
+        from ..mouse_phantom import uses_tissue_water
+
+        if not uses_tissue_water(phantom.config.nucleus):
+            return 0
+        labels = getattr(phantom, "anatomy_labels", None)
+        if labels is None:
+            return 0
+        arr = np.asarray(labels)
+        # Non-zero tissue labels excluding pure blood labels (9, 10) and vessel mask
+        mask = (arr > 0) & (arr != 9) & (arr != 10)
+        vmask = getattr(phantom, "vessel_mask", None)
+        if vmask is not None:
+            vm = np.asarray(vmask, dtype=bool)
+            if vm.shape == mask.shape:
+                mask = mask & (~vm)
+        return int(np.count_nonzero(mask))
+    except Exception:
+        return 0
+
+
 class MotionPresetWidget(QGroupBox):
     """Collapsible motion-preset and Lagrangian particle snapshot settings."""
 
@@ -106,6 +160,7 @@ class MotionPresetWidget(QGroupBox):
     def __init__(self, parent=None):
         super().__init__("Spin motion", parent)
         self._phantom = None
+        self._user_edited_diffusivity = False
         self._build_ui()
         self._update_visibility()
 
@@ -252,7 +307,7 @@ class MotionPresetWidget(QGroupBox):
         self.diffusivity_e3_mm2_s = _double_spin(
             0.0, 50.0, 2.0, decimals=3, step=0.1, suffix=" ×10⁻³ mm²/s"
         )
-        self.diffusivity_e3_mm2_s.valueChanged.connect(self._emit_changed)
+        self.diffusivity_e3_mm2_s.valueChanged.connect(self._on_diffusivity_edited)
         diff_form.addRow("ADC preset", self.diffusion_tissue_combo)
         diff_form.addRow("Diffusivity D", self.diffusivity_e3_mm2_s)
         root.addWidget(self.diffusion_widget)
@@ -281,6 +336,7 @@ class MotionPresetWidget(QGroupBox):
             "Poiseuille (laminar parabolic)", "poiseuille"
         )
         self.mouse_override_profile.addItem("Plug (uniform velocity)", "plug")
+        self.mouse_override_profile.setToolTip(FLOW_PROFILE_TOOLTIP)
         self.mouse_override_profile.currentIndexChanged.connect(self._emit_changed)
         self.mouse_override_recirculation = QCheckBox("Venous return & recirculation")
         self.mouse_override_recirculation.setChecked(True)
@@ -342,6 +398,18 @@ class MotionPresetWidget(QGroupBox):
 
     def set_phantom_context(self, phantom) -> None:
         self._phantom = phantom
+        if not self._user_edited_diffusivity:
+            temp_c = _phantom_temperature_c(phantom)
+            if temp_c is not None:
+                # Match default free-water diffusivity to phantom temperature (~37 C vs ~20 C)
+                target_idx = 2 if temp_c >= 30.0 else 1
+                target_val = 3.0 if temp_c >= 30.0 else 2.0
+                self.diffusion_tissue_combo.blockSignals(True)
+                self.diffusivity_e3_mm2_s.blockSignals(True)
+                self.diffusion_tissue_combo.setCurrentIndex(target_idx)
+                self.diffusivity_e3_mm2_s.setValue(target_val)
+                self.diffusion_tissue_combo.blockSignals(False)
+                self.diffusivity_e3_mm2_s.blockSignals(False)
         if _is_mouse_phantom(phantom):
             cfg = phantom.config
             # Sync override defaults only when not actively in override mode
@@ -459,8 +527,9 @@ class MotionPresetWidget(QGroupBox):
 
         if key == "none":
             if _mouse_phantom_is_lagrangian(phantom):
-                cfg = phantom.build_moving_config(return_particle_snapshots=capture)
-                return None, cfg, _auto_ckpts()
+                # Preset 'None' uses phantom defaults cleanly with 0 snapshot frames.
+                cfg = phantom.build_moving_config(return_particle_snapshots=False)
+                return None, cfg, ()
             return None, None, ()
 
         if key == "mouse_perfusion_override":
@@ -677,9 +746,17 @@ class MotionPresetWidget(QGroupBox):
         self.motion_changed.emit()
 
     def _on_diffusion_tissue_changed(self, *_args) -> None:
+        self._user_edited_diffusivity = True
         val = self.diffusion_tissue_combo.currentData()
         if val is not None:
+            self.diffusivity_e3_mm2_s.blockSignals(True)
             self.diffusivity_e3_mm2_s.setValue(float(val))
+            self.diffusivity_e3_mm2_s.blockSignals(False)
+        self._emit_changed()
+
+    def _on_diffusivity_edited(self, *_args) -> None:
+        self._user_edited_diffusivity = True
+        self._emit_changed()
 
     def _on_mouse_override_changed(self, *_args) -> None:
         self._update_visibility()
@@ -713,28 +790,31 @@ class MotionPresetWidget(QGroupBox):
         ):
             w.setEnabled(override_is_lag)
 
-        show_exec = (
-            (key not in ("none", "mouse_perfusion_override"))
-            or (key == "none" and mouse_lag)
-            or (key == "mouse_perfusion_override" and override_is_lag)
+        show_exec = (key not in ("none", "mouse_perfusion_override")) or (
+            key == "mouse_perfusion_override" and override_is_lag
         )
         self.execution_widget.setVisible(show_exec)
         self.auto_snapshot_frames.setEnabled(self.capture_snapshots.isChecked())
-        # Hide sub-step/seed when inheriting mouse phantom's own config
-        inherit_mouse = key == "none" and mouse_lag
-        self.motion_timestep_ms.setEnabled(not inherit_mouse)
-        self.motion_seed.setEnabled(not inherit_mouse)
+        self.motion_timestep_ms.setEnabled(True)
+        self.motion_seed.setEnabled(True)
 
         if key == "none" and mouse_lag:
             cfg = self._phantom.config
             br = ", active breathing" if cfg.breathing_enabled else ""
+            n_stat = _mouse_stationary_tissue_count(self._phantom)
+            if n_stat > 0:
+                part_desc = (
+                    f"{cfg.lagrangian_num_particles:,} blood + "
+                    f"{n_stat:,} tissue particles"
+                )
+            else:
+                part_desc = f"{cfg.lagrangian_num_particles:,} bolus particles"
             self.context_banner.setStyleSheet(
                 "QLabel { color: #2e7d32; font-size: 11px; }"
             )
             self.context_banner.setText(
                 f"Active from Mouse Phantom: Lagrangian perfusion "
-                f"({cfg.lagrangian_num_particles:,} particles, "
-                f"{cfg.lagrangian_velocity_profile}{br})"
+                f"({part_desc}, {cfg.lagrangian_velocity_profile}{br})"
             )
             self.context_banner.show()
         elif key == "mouse_perfusion_override" and not _is_mouse_phantom(self._phantom):

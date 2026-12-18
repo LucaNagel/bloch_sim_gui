@@ -380,7 +380,8 @@ static inline void sample_organ_position(
     *pz = m->organ_voxel_pos_m[3 * idx + 2] + jz;
 }
 
-/* Advance vascular/capillary/tissue state by dt; returns updated (px,py,pz) */
+/* Advance vascular/capillary/tissue state by dt using exact CTMC residual time;
+ * returns updated (px, py, pz) with zero transition-delay bias on coarse idle steps. */
 static inline void step_vascular(
     const bloch_moving_motion_t *m,
     const bloch_moving_grid_t *g,
@@ -390,11 +391,11 @@ static inline void step_vascular(
     int32_t *comp, int32_t *edge_id, double *edge_s,
     double *px, double *py, double *pz
 ) {
-    if (*comp == BLOCH_COMP_VESSEL) {
-        double rem_dt = dt;
-        int hops = 0;
-        while (rem_dt > 0.0 && *comp == BLOCH_COMP_VESSEL && hops < 8) {
-            hops++;
+    double rem_dt = dt;
+    int hops = 0;
+    while (rem_dt > 0.0 && hops < 16) {
+        hops++;
+        if (*comp == BLOCH_COMP_VESSEL) {
             bloch_vessel_edge_t e = m->edges[*edge_id];
             double v = (double)e.mean_vel_m_s;
             if (e.profile_exp > 0.5) {
@@ -423,7 +424,7 @@ static inline void step_vascular(
                 }
                 u4_t rnd = philox4x32_10(gspin, op_idx, sub_idx, 100u + (uint32_t)hops, seed, 0x56415343u);
                 if (nd.organ_id >= 0) {
-                    /* Enter organ capillary bed */
+                    /* Enter organ capillary bed and carry remaining rem_dt forward */
                     *comp = BLOCH_COMP_CAPILLARY;
                     *edge_id = dst; /* remember organ node for venous exit */
                     *edge_s = 0.0;
@@ -431,7 +432,6 @@ static inline void step_vascular(
                     *py = (double)nd.pos_m[1];
                     *pz = (double)nd.pos_m[2];
                     sample_organ_position(m, g, nd.organ_id, rnd, px, py, pz);
-                    return;
                 } else {
                     int32_t next_e = pick_outgoing_edge(m, dst, u32_to_uniform(rnd.v[0]));
                     if (next_e < 0) {
@@ -443,46 +443,67 @@ static inline void step_vascular(
                     vascular_edge_pos(m, *edge_id, 0.0, r_norm, azim, px, py, pz);
                 }
             }
-        }
-    } else if (*comp == BLOCH_COMP_CAPILLARY) {
-        bloch_vessel_node_t nd = m->nodes[*edge_id];
-        u4_t rnd = philox4x32_10(gspin, op_idx, sub_idx, 200u, seed, 0x43415049u);
-        double u_ex = u32_to_uniform(rnd.v[0]);
-        double p_extrav = (nd.extrav_rate_s_inv > 0.0f)
-            ? one_minus_exp_neg((double)nd.extrav_rate_s_inv * dt) : 0.0;
-        if (u_ex < p_extrav) {
-            *comp = BLOCH_COMP_TISSUE;
-            return;
-        }
-        double p_exit = (nd.capillary_mtt_s > 0.0f)
-            ? one_minus_exp_neg(dt / (double)nd.capillary_mtt_s) : 0.0;
-        if (u32_to_uniform(rnd.v[1]) < p_exit) {
-            int32_t next_e = pick_outgoing_edge(m, *edge_id, u32_to_uniform(rnd.v[2]));
-            if (next_e < 0) {
-                *comp = BLOCH_COMP_EXITED;
-            } else {
-                *comp = BLOCH_COMP_VESSEL;
-                *edge_id = next_e;
-                *edge_s = 0.0;
-                vascular_edge_pos(m, *edge_id, 0.0, r_norm, azim, px, py, pz);
+        } else if (*comp == BLOCH_COMP_CAPILLARY) {
+            bloch_vessel_node_t nd = m->nodes[*edge_id];
+            double k_ex = (nd.extrav_rate_s_inv > 0.0f) ? (double)nd.extrav_rate_s_inv : 0.0;
+            double k_exit = (nd.capillary_mtt_s > 0.0f) ? (1.0 / (double)nd.capillary_mtt_s) : 0.0;
+            double k_tot = k_ex + k_exit;
+            if (k_tot <= 0.0) {
+                rem_dt = 0.0;
+                break;
             }
-        }
-    } else if (*comp == BLOCH_COMP_TISSUE) {
-        bloch_vessel_node_t nd = m->nodes[*edge_id];
-        if (nd.washout_rate_s_inv > 0.0f) {
-            u4_t rnd = philox4x32_10(gspin, op_idx, sub_idx, 300u, seed, 0x54495353u);
-            double p_wash = one_minus_exp_neg((double)nd.washout_rate_s_inv * dt);
-            if (u32_to_uniform(rnd.v[0]) < p_wash) {
-                int32_t next_e = pick_outgoing_edge(m, *edge_id, u32_to_uniform(rnd.v[1]));
-                if (next_e < 0) {
-                    *comp = BLOCH_COMP_EXITED;
+            u4_t rnd = philox4x32_10(gspin, op_idx, sub_idx, 200u + (uint32_t)hops, seed, 0x43415049u);
+            double u0 = u32_to_uniform(rnd.v[0]);
+            double p_event = one_minus_exp_neg(k_tot * rem_dt);
+            if (u0 < p_event) {
+                /* Exact conditional exponential holding time inside [0, rem_dt] */
+                double t_hold = -log1p(-u0) / k_tot;
+                rem_dt -= t_hold;
+                if (rem_dt < 0.0) rem_dt = 0.0;
+                if (u32_to_uniform(rnd.v[1]) < (k_ex / k_tot)) {
+                    *comp = BLOCH_COMP_TISSUE;
                 } else {
+                    int32_t next_e = pick_outgoing_edge(m, *edge_id, u32_to_uniform(rnd.v[2]));
+                    if (next_e < 0) {
+                        *comp = BLOCH_COMP_EXITED;
+                        return;
+                    }
                     *comp = BLOCH_COMP_VESSEL;
                     *edge_id = next_e;
                     *edge_s = 0.0;
                     vascular_edge_pos(m, *edge_id, 0.0, r_norm, azim, px, py, pz);
                 }
+            } else {
+                rem_dt = 0.0;
             }
+        } else if (*comp == BLOCH_COMP_TISSUE) {
+            bloch_vessel_node_t nd = m->nodes[*edge_id];
+            double k_wash = (nd.washout_rate_s_inv > 0.0f) ? (double)nd.washout_rate_s_inv : 0.0;
+            if (k_wash <= 0.0) {
+                rem_dt = 0.0;
+                break;
+            }
+            u4_t rnd = philox4x32_10(gspin, op_idx, sub_idx, 300u + (uint32_t)hops, seed, 0x54495353u);
+            double u0 = u32_to_uniform(rnd.v[0]);
+            double p_wash = one_minus_exp_neg(k_wash * rem_dt);
+            if (u0 < p_wash) {
+                double t_hold = -log1p(-u0) / k_wash;
+                rem_dt -= t_hold;
+                if (rem_dt < 0.0) rem_dt = 0.0;
+                int32_t next_e = pick_outgoing_edge(m, *edge_id, u32_to_uniform(rnd.v[1]));
+                if (next_e < 0) {
+                    *comp = BLOCH_COMP_EXITED;
+                    return;
+                }
+                *comp = BLOCH_COMP_VESSEL;
+                *edge_id = next_e;
+                *edge_s = 0.0;
+                vascular_edge_pos(m, *edge_id, 0.0, r_norm, azim, px, py, pz);
+            } else {
+                rem_dt = 0.0;
+            }
+        } else {
+            break;
         }
     }
 }
@@ -586,9 +607,10 @@ static inline void apply_free_bloch_step(
         my[p] = ny;
     }
 
-    /* Longitudinal relaxation + precursor->product conversion (only in tissue / static) */
+    /* Longitudinal relaxation + precursor->product conversion (only in tissue / static / non-vascular) */
     int conv_allowed = (t_mid >= run->conversion_start_s) &&
-        (comp == BLOCH_COMP_TISSUE || comp == BLOCH_COMP_STATIC);
+        (comp == BLOCH_COMP_TISSUE || comp == BLOCH_COMP_STATIC ||
+         comp == BLOCH_COMP_FLOW || comp == BLOCH_COMP_IVIM_PSEUDO);
     double keff[BLOCH_MOV_MAX_POOLS];
     double ksum = 0.0;
     for (int32_t j = 0; j + 1 < npools; j++) {
@@ -670,11 +692,13 @@ static inline void advance_motion_and_free(
             mx[p] = 0.0; my[p] = 0.0; mz[p] = 0.0;
             if (track_conc) mc[p] = 0.0;
         }
+        int32_t bp = m->blood_pool_idx;
+        if (bp < 0 || bp >= npools) bp = 0;
         if (track_conc) {
-            mc[0] = weight;
-            mz[0] = weight * init_pol;
+            mc[bp] = weight;
+            mz[bp] = weight * init_pol;
         } else {
-            mz[0] = init_pol;
+            mz[bp] = init_pol;
         }
         vascular_edge_pos(m, *edge_id, *edge_s, r_norm, azim, px, py, pz);
         t0 = active_t0;
@@ -702,8 +726,8 @@ static inline void advance_motion_and_free(
         }
     }
 
-    /* 2. Deterministic velocity field (RK2 midpoint) */
-    if ((m->motion_flags & BLOCH_MOT_VELOCITY) != 0u && *comp != BLOCH_COMP_VESSEL) {
+    /* 2. Deterministic velocity field (RK2 midpoint; only FLOW particles advect) */
+    if ((m->motion_flags & BLOCH_MOT_VELOCITY) != 0u && *comp == BLOCH_COMP_FLOW) {
         double vx0, vy0, vz0;
         eval_velocity(m, g, x1, y1, z1, t0, &vx0, &vy0, &vz0);
         double xm = x1 + 0.5 * vx0 * dt;
@@ -716,18 +740,58 @@ static inline void advance_motion_and_free(
         z1 += vzm * dt;
     }
 
-    /* 3. Brownian diffusion with exact correlated Wiener gradient integral */
+    /* 3. Brownian diffusion: isotropic, anisotropic 3x3 DTI Cholesky,
+     *    semi-permeable compartment barriers, and bi-exponential IVIM D*. */
     if ((m->motion_flags & BLOCH_MOT_DIFFUSION) != 0u && *comp != BLOCH_COMP_VESSEL) {
-        double D = m->scalar_diffusivity_m2_s;
+        int is_ivim = (*comp == BLOCH_COMP_IVIM_PSEUDO);
+        int use_tensor = (!is_ivim && m->diff_is_anisotropic != 0);
         int inside_d = 1;
         size_t vox0 = 0;
-        if (g != NULL && (g->diffusivity != NULL || g->restricted_mask != NULL)) {
+        if (g != NULL && (g->diffusivity != NULL || g->diff_chol != NULL ||
+                          g->pseudo_diffusivity != NULL || g->restricted_mask != NULL)) {
             vox0 = grid_nearest_idx(g, x1, y1, z1, &inside_d);
-            if (g->diffusivity != NULL) {
-                D = inside_d ? g->diffusivity[vox0] : 0.0;
-            }
         }
-        if (D > 0.0) {
+
+        double D_eff = 0.0;
+        double L00 = 0.0, L10 = 0.0, L11 = 0.0, L20 = 0.0, L21 = 0.0, L22 = 0.0;
+        int has_diff = 0;
+        if (is_ivim) {
+            D_eff = m->scalar_pseudo_diffusivity_m2_s;
+            if (g != NULL && g->pseudo_diffusivity != NULL) {
+                D_eff = inside_d ? g->pseudo_diffusivity[vox0] : 0.0;
+            }
+            has_diff = (D_eff > 0.0);
+        } else if (use_tensor) {
+            if (g != NULL && g->diff_chol != NULL) {
+                if (inside_d) {
+                    size_t nvox = (size_t)g->nx * (size_t)g->ny * (size_t)g->nz;
+                    L00 = g->diff_chol[0u * nvox + vox0];
+                    L10 = g->diff_chol[1u * nvox + vox0];
+                    L11 = g->diff_chol[2u * nvox + vox0];
+                    L20 = g->diff_chol[3u * nvox + vox0];
+                    L21 = g->diff_chol[4u * nvox + vox0];
+                    L22 = g->diff_chol[5u * nvox + vox0];
+                }
+            } else {
+                L00 = m->scalar_diff_chol[0];
+                L10 = m->scalar_diff_chol[1];
+                L11 = m->scalar_diff_chol[2];
+                L20 = m->scalar_diff_chol[3];
+                L21 = m->scalar_diff_chol[4];
+                L22 = m->scalar_diff_chol[5];
+            }
+            D_eff = (L00 * L00 + L10 * L10 + L11 * L11 +
+                     L20 * L20 + L21 * L21 + L22 * L22) / 3.0;
+            has_diff = (D_eff > 0.0);
+        } else {
+            D_eff = m->scalar_diffusivity_m2_s;
+            if (g != NULL && g->diffusivity != NULL) {
+                D_eff = inside_d ? g->diffusivity[vox0] : 0.0;
+            }
+            has_diff = (D_eff > 0.0);
+        }
+
+        if (has_diff) {
             u4_t r0 = philox4x32_10(gspin, op_idx, sub_idx, 0u, m->seed, 0x44494646u);
             u4_t r1 = philox4x32_10(gspin, op_idx, sub_idx, 1u, m->seed, 0x44494646u);
             double xi1x, xi1y, xi1z, xi2x, xi2y, xi2z;
@@ -735,31 +799,58 @@ static inline void advance_motion_and_free(
             box_muller(r0.v[2], r0.v[3], &xi1z, &xi2x);
             box_muller(r1.v[0], r1.v[1], &xi2y, &xi2z);
 
-            double sig_pos = sqrt(2.0 * D * dt);
-            double sig_int = sqrt(D * dt / 6.0);
-            double ddx = sig_pos * xi1x;
-            double ddy = sig_pos * xi1y;
-            double ddz = sig_pos * xi1z;
+            double ddx, ddy, ddz, wex, wey, wez;
+            if (use_tensor) {
+                double s_pos = sqrt(2.0 * dt);
+                double s_int = sqrt(dt / 6.0);
+                ddx = s_pos * (L00 * xi1x);
+                ddy = s_pos * (L10 * xi1x + L11 * xi1y);
+                ddz = s_pos * (L20 * xi1x + L21 * xi1y + L22 * xi1z);
+                wex = s_int * (L00 * xi2x);
+                wey = s_int * (L10 * xi2x + L11 * xi2y);
+                wez = s_int * (L20 * xi2x + L21 * xi2y + L22 * xi2z);
+            } else {
+                double sig_pos = sqrt(2.0 * D_eff * dt);
+                double sig_int = sqrt(D_eff * dt / 6.0);
+                ddx = sig_pos * xi1x;
+                ddy = sig_pos * xi1y;
+                ddz = sig_pos * xi1z;
+                wex = sig_int * xi2x;
+                wey = sig_int * xi2y;
+                wez = sig_int * xi2z;
+            }
 
             double cand_x = x1 + ddx;
             double cand_y = y1 + ddy;
             double cand_z = z1 + ddz;
 
             int accept = 1;
-            if (g != NULL && g->restricted_mask != NULL && inside_d) {
+            if (!is_ivim && g != NULL && g->restricted_mask != NULL && inside_d) {
                 int inside_c = 1;
                 size_t vox_c = grid_nearest_idx(g, cand_x, cand_y, cand_z, &inside_c);
-                if (!inside_c || g->restricted_mask[vox_c] != g->restricted_mask[vox0]) {
-                    accept = 0; /* Elastic reflection at compartment wall */
+                if (!inside_c) {
+                    accept = 0; /* Elastic reflection at outer domain wall */
+                } else if (g->restricted_mask[vox_c] != g->restricted_mask[vox0]) {
+                    double p_trans = m->barrier_transmission_prob;
+                    if (m->barrier_permeability_m_s > 0.0 && D_eff > 0.0) {
+                        double alpha = m->barrier_permeability_m_s * sqrt(M_PI * dt / D_eff);
+                        p_trans = (alpha < 1.0) ? alpha : 1.0;
+                    }
+                    if (p_trans <= 0.0) {
+                        accept = 0;
+                    } else if (p_trans < 1.0) {
+                        double u_bar = u32_to_uniform(r1.v[2]);
+                        accept = (u_bar < p_trans) ? 1 : 0;
+                    }
                 }
             }
             if (accept) {
                 x1 = cand_x;
                 y1 = cand_y;
                 z1 = cand_z;
-                wiener_extra_x = sig_int * xi2x;
-                wiener_extra_y = sig_int * xi2y;
-                wiener_extra_z = sig_int * xi2z;
+                wiener_extra_x = wex;
+                wiener_extra_y = wey;
+                wiener_extra_z = wez;
             }
         }
     }
@@ -786,8 +877,9 @@ static inline void advance_motion_and_free(
         mx, my, mz, mc
     );
 
-    /* Apply boundary conditions to updated base position (non-vascular) */
-    if ((m->motion_flags & BLOCH_MOT_VASCULAR) == 0u && m->boundary_mode != BLOCH_BC_OPEN) {
+    /* Apply boundary conditions to updated base position (flowing non-vascular only) */
+    if ((m->motion_flags & BLOCH_MOT_VASCULAR) == 0u &&
+        *comp == BLOCH_COMP_FLOW && m->boundary_mode != BLOCH_BC_OPEN) {
         int exited = 0;
         double old_x = x1, old_y = y1, old_z = z1;
         apply_boundary_axis(&x1, m->bounds_min[0], m->bounds_max[0], m->boundary_mode, &exited);
@@ -871,6 +963,7 @@ int bloch_moving_run_cpu(const bloch_moving_run_t *run) {
     }
 
     const double max_dt = (m->max_motion_dt_s > 0.0) ? m->max_motion_dt_s : 1e-3;
+    const double idle_dt = (m->idle_max_motion_dt_s > max_dt) ? m->idle_max_motion_dt_s : max_dt;
     const double t_end_seq = (run->nops > 0 && run->op_t_start_s != NULL)
         ? (run->op_t_start_s[run->nops - 1] +
            ((run->ops[run->nops - 1].kind == BLOCH_OP_FREE) ? run->ops[run->nops - 1].dt : 0.0))
@@ -927,9 +1020,11 @@ int bloch_moving_run_cpu(const bloch_moving_run_t *run) {
                     if (op.kind == BLOCH_OP_FREE) {
                         double dt_total = op.dt;
                         if (dt_total <= 0.0) continue;
+                        double step_cap = (op.gx == 0.0 && op.gy == 0.0 && op.gz == 0.0)
+                            ? idle_dt : max_dt;
                         int32_t n_sub = 1;
-                        if (m->motion_flags != 0u && dt_total > max_dt) {
-                            n_sub = (int32_t)ceil(dt_total / max_dt);
+                        if (m->motion_flags != 0u && dt_total > step_cap * (1.0 + 1e-5)) {
+                            n_sub = (int32_t)ceil(dt_total / step_cap - 1e-5);
                             if (n_sub < 1) n_sub = 1;
                         }
                         double h = dt_total / (double)n_sub;

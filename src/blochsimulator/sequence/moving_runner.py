@@ -20,8 +20,11 @@ from ..kernel_capabilities import KernelFallbackWarning
 from ..motion import (
     MOTION_FLAG_VASCULAR,
     PARTICLE_EXITED,
+    PARTICLE_FLOW,
+    PARTICLE_IVIM_PSEUDO,
     PARTICLE_STATIC,
     PARTICLE_UNBORN,
+    PARTICLE_VESSEL,
     CompositeMotion,
     MovingSpinConfig,
     ParticleSnapshot,
@@ -35,6 +38,38 @@ from .spin_sampling import phantom_voxel_basis_m
 
 _DEFAULT_CHUNK_PARTICLES_INTERACTIVE = 262_144
 _DEFAULT_CHUNK_PARTICLES_BATCH = 2_097_152
+
+
+def _compute_moving_chunk_size(
+    n_items: int,
+    *,
+    bytecode,
+    effective_npools: int,
+    actual_backend: str,
+    interactive: bool,
+    spins_per_voxel: int = 1,
+) -> int:
+    """Choose chunk size balancing GPU saturation with smooth interactive progress."""
+    if n_items <= 0:
+        return 1
+    max_part = (
+        _DEFAULT_CHUNK_PARTICLES_INTERACTIVE
+        if interactive
+        else _DEFAULT_CHUNK_PARTICLES_BATCH
+    )
+    if interactive:
+        ops_per_part = max(
+            1,
+            (int(bytecode.n_ops) + 2 * int(bytecode.n_rf_steps))
+            * max(1, int(effective_npools)),
+        )
+        # Keep Metal GPU fully occupied (>= 16k particles/chunk) while updating
+        # progress roughly every 0.3-1.0 s on heavy multi-repetition sequences.
+        target_work = 1_500_000_000 if actual_backend == "metal" else 150_000_000
+        min_part = 16_384 if actual_backend == "metal" else 4_096
+        max_part = max(min_part, min(max_part, int(target_work // ops_per_part)))
+    chunk_items = max(1, max_part // max(1, int(spins_per_voxel)))
+    return min(int(n_items), chunk_items)
 
 
 def _load_moving_backend(requested: str):
@@ -146,12 +181,19 @@ def _build_motion_dict(
     bounds_max: tuple[float, float, float],
     particle_id_offset: int = 0,
     vessel_arrays: dict | None = None,
+    blood_pool_idx: int = 0,
 ) -> dict:
     mdict: dict = {
         "motion_flags": int(motion.flags),
         "seed": int(config.seed),
         "particle_id_offset": int(particle_id_offset),
         "max_motion_dt_s": float(config.motion_timestep_s),
+        "idle_max_motion_dt_s": (
+            float(config.idle_motion_timestep_s)
+            if config.idle_motion_timestep_s is not None
+            else 0.0
+        ),
+        "blood_pool_idx": int(blood_pool_idx),
         "bounds_min": bounds_min,
         "bounds_max": bounds_max,
     }
@@ -179,8 +221,23 @@ def _build_motion_dict(
             mdict["pulse_values"] = np.asarray(pc.values, dtype=np.float64)
 
     diff = motion.diffusion
-    if diff is not None and not diff.is_spatial:
-        mdict["scalar_diffusivity_m2_s"] = float(diff.scalar_diffusivity)
+    if diff is not None:
+        if diff.is_anisotropic:
+            mdict["diff_is_anisotropic"] = True
+            if not diff.is_spatial_tensor:
+                mdict["scalar_diff_chol"] = diff.scalar_cholesky
+        elif not diff.is_spatial:
+            mdict["scalar_diffusivity_m2_s"] = float(diff.scalar_diffusivity)
+        mdict["barrier_transmission_prob"] = float(diff.barrier_transmission_prob)
+        mdict["barrier_permeability_m_s"] = (
+            float(diff.barrier_permeability_m_s)
+            if diff.barrier_permeability_m_s is not None
+            else 0.0
+        )
+        if diff.has_ivim and not diff.is_spatial_pseudo:
+            mdict["scalar_pseudo_diffusivity_m2_s"] = float(
+                diff.scalar_pseudo_diffusivity
+            )
 
     br = motion.breathing
     if br is not None:
@@ -197,6 +254,182 @@ def _build_motion_dict(
         mdict.update(vessel_arrays)
 
     return mdict
+
+
+def _populate_diffusion_grid(
+    grid_dict: dict, diff, shape3: tuple[int, int, int]
+) -> None:
+    """Populate 3D diffusion, DTI Cholesky, IVIM D*, and barrier maps into grid_dict."""
+    if diff is None:
+        return
+    if diff.is_anisotropic and diff.is_spatial_tensor:
+        grid_dict["diff_chol"] = diff.spatial_cholesky_soa(shape3)
+    elif diff.is_spatial:
+        grid_dict["diffusivity"] = _reshape_3d(diff.diffusivity_m2_s, shape3)
+    if diff.has_ivim and diff.is_spatial_pseudo:
+        grid_dict["pseudo_diffusivity"] = _reshape_3d(
+            diff.pseudo_diffusivity_m2_s, shape3
+        )
+    if diff.restricted_mask is not None:
+        grid_dict["restricted_mask"] = _reshape_3d(
+            diff.restricted_mask, shape3, dtype=np.int32
+        )
+
+
+def _lookup_voxel_map(arr, voxel_indices: np.ndarray, nvox: int, name: str, dtype):
+    """Extract per-spin values from a scalar or phantom-shaped array."""
+    if isinstance(arr, np.ndarray):
+        flat = np.asarray(arr, dtype=dtype).ravel()
+        if flat.size != nvox:
+            raise ValueError(
+                f"{name} has {flat.size} elements, expected {nvox} matching phantom grid"
+            )
+        return flat[voxel_indices]
+    return np.full(voxel_indices.size, arr, dtype=dtype)
+
+
+def _expand_single_pool_chunk(
+    *,
+    c_pos: np.ndarray,
+    c_r1: np.ndarray,
+    c_r2: np.ndarray,
+    c_df: np.ndarray,
+    c_subw: np.ndarray,
+    c_pd: np.ndarray,
+    c_tx: np.ndarray | None,
+    c_rx: np.ndarray | None,
+    c_m0: np.ndarray,
+    c_eq: np.ndarray | None,
+    parent_local_idx: np.ndarray,
+    vox_indices: np.ndarray,
+    nvox: int,
+    voxel_volume_scale: float,
+    comp_motion: CompositeMotion,
+):
+    """Assign compartments and perform variance-reduced hybrid / IVIM particle splitting."""
+    n_base = int(c_pos.shape[0])
+    vel = comp_motion.velocity
+    diff = comp_motion.diffusion
+    has_vel = bool(vel is not None and vel.has_nonzero_motion)
+
+    # 1. Velocity / Hybrid Tissue-Blood expansion
+    if has_vel and vel.hybrid_blood is not None:
+        hb = vel.hybrid_blood
+        fb = _lookup_voxel_map(
+            hb.blood_volume_fraction,
+            vox_indices,
+            nvox,
+            "blood_volume_fraction",
+            np.float64,
+        )
+        if vel.stationary_mask is not None:
+            smask = _lookup_voxel_map(
+                vel.stationary_mask, vox_indices, nvox, "stationary_mask", bool
+            )
+            fb = np.where(smask, 0.0, fb)
+
+        t_sel = np.flatnonzero(fb < 1.0)
+        b_sel = np.flatnonzero(fb > 0.0)
+        parts_idx = np.concatenate((t_sel, b_sel))
+        ft = 1.0 - fb[t_sel]
+        fb_pos = fb[b_sel]
+
+        pos = c_pos[parts_idx]
+        r1 = np.concatenate(
+            (c_r1[t_sel], np.full(b_sel.size, 1.0 / hb.blood_t1_s, dtype=np.float64))
+        )
+        r2 = np.concatenate(
+            (c_r2[t_sel], np.full(b_sel.size, 1.0 / hb.blood_t2_s, dtype=np.float64))
+        )
+        df = np.concatenate((c_df[t_sel], c_df[b_sel] + float(hb.blood_df_hz)))
+        if hb.blood_pd is not None:
+            b_pd_vals = float(hb.blood_pd) * voxel_volume_scale * c_subw[b_sel] * fb_pos
+        else:
+            b_pd_vals = c_pd[b_sel] * fb_pos
+        t_pd_vals = c_pd[t_sel] * ft
+        pd = np.concatenate((t_pd_vals, b_pd_vals))
+        splat_w = np.concatenate((c_subw[t_sel] * ft, c_subw[b_sel] * fb_pos))
+        if hb.blood_pd is not None:
+            splat_w = np.where(pd > 0.0, pd, splat_w)
+
+        tx = None if c_tx is None else c_tx[parts_idx]
+        rx = None if c_rx is None else c_rx[:, parts_idx]
+        m0 = c_m0[parts_idx].copy()
+        if hb.blood_equilibrium_mz is not None:
+            beq = float(hb.blood_equilibrium_mz)
+            if b_sel.size > 0:
+                m0[t_sel.size :, 2] = beq
+            base_eq = np.ones(n_base, dtype=np.float64) if c_eq is None else c_eq
+            eq = np.concatenate(
+                (base_eq[t_sel], np.full(b_sel.size, beq, dtype=np.float64))
+            )
+        else:
+            eq = None if c_eq is None else c_eq[parts_idx]
+
+        comp = np.concatenate(
+            (
+                np.full(t_sel.size, PARTICLE_STATIC, dtype=np.int32),
+                np.full(b_sel.size, PARTICLE_FLOW, dtype=np.int32),
+            )
+        )
+        p_parent = parent_local_idx[parts_idx]
+        p_vox = vox_indices[parts_idx]
+    else:
+        pos = c_pos
+        r1 = c_r1
+        r2 = c_r2
+        df = c_df
+        pd = c_pd
+        splat_w = c_subw
+        tx = c_tx
+        rx = c_rx
+        m0 = c_m0
+        eq = c_eq
+        p_parent = parent_local_idx
+        p_vox = vox_indices
+        if has_vel:
+            if vel.stationary_mask is not None:
+                smask = _lookup_voxel_map(
+                    vel.stationary_mask, vox_indices, nvox, "stationary_mask", bool
+                )
+                comp = np.where(smask, PARTICLE_STATIC, PARTICLE_FLOW).astype(np.int32)
+            else:
+                comp = np.full(n_base, PARTICLE_FLOW, dtype=np.int32)
+        else:
+            comp = np.full(n_base, PARTICLE_STATIC, dtype=np.int32)
+
+    # 2. Variance-reduced IVIM splitting on STATIC particles
+    if diff is not None and diff.has_ivim:
+        f_ivim = _lookup_voxel_map(
+            diff.perfusion_fraction, p_vox, nvox, "perfusion_fraction", np.float64
+        )
+        is_static = comp == PARTICLE_STATIC
+        keep_tissue = (~is_static) | (f_ivim < 1.0)
+        spawn_pseudo = is_static & (f_ivim > 0.0)
+        t_idx = np.flatnonzero(keep_tissue)
+        p_idx = np.flatnonzero(spawn_pseudo)
+        if p_idx.size > 0:
+            all_idx = np.concatenate((t_idx, p_idx))
+            scale_t = np.where(is_static[t_idx], 1.0 - f_ivim[t_idx], 1.0)
+            scale_p = f_ivim[p_idx]
+            scale_all = np.concatenate((scale_t, scale_p))
+
+            pos = pos[all_idx]
+            r1 = r1[all_idx]
+            r2 = r2[all_idx]
+            df = df[all_idx]
+            pd = pd[all_idx] * scale_all
+            splat_w = splat_w[all_idx] * scale_all
+            tx = None if tx is None else tx[all_idx]
+            rx = None if rx is None else rx[:, all_idx]
+            m0 = m0[all_idx]
+            eq = None if eq is None else eq[all_idx]
+            comp = np.concatenate(
+                (comp[t_idx], np.full(p_idx.size, PARTICLE_IVIM_PSEUDO, dtype=np.int32))
+            )
+            p_parent = p_parent[all_idx]
+
+    return pos, r1, r2, df, pd, splat_w, tx, rx, m0, eq, comp, p_parent
 
 
 def _pack_vascular_arrays(vascular: VascularPerfusionMotion) -> dict:
@@ -433,15 +666,7 @@ def run_moving_sequence_backend(
         grid_dict["vel_y"] = np.ascontiguousarray(vmap[..., 1], dtype=np.float64)
         grid_dict["vel_z"] = np.ascontiguousarray(vmap[..., 2], dtype=np.float64)
 
-    if comp_motion.diffusion is not None:
-        if comp_motion.diffusion.is_spatial:
-            grid_dict["diffusivity"] = _reshape_3d(
-                comp_motion.diffusion.diffusivity_m2_s, shape3
-            )
-        if comp_motion.diffusion.restricted_mask is not None:
-            grid_dict["restricted_mask"] = _reshape_3d(
-                comp_motion.diffusion.restricted_mask, shape3, dtype=np.int32
-            )
+    _populate_diffusion_grid(grid_dict, comp_motion.diffusion, shape3)
 
     voxel_basis_m = None
     subvoxel_offsets_m = None
@@ -452,13 +677,14 @@ def run_moving_sequence_backend(
         subvoxel_offsets_m, subvoxel_weights = sampling.offsets_m(voxel_basis_m)
 
     interactive = progress_callback is not None or preview_callback is not None
-    max_part_chunk = (
-        _DEFAULT_CHUNK_PARTICLES_INTERACTIVE
-        if interactive
-        else _DEFAULT_CHUNK_PARTICLES_BATCH
+    chunk_voxels = _compute_moving_chunk_size(
+        n_active,
+        bytecode=bytecode,
+        effective_npools=1,
+        actual_backend=actual_backend,
+        interactive=interactive,
+        spins_per_voxel=spins_per_voxel,
     )
-    chunk_voxels = max(1, max_part_chunk // max(1, spins_per_voxel))
-    chunk_voxels = min(chunk_voxels, n_active)
 
     coil_signal = np.zeros((n_rx_coils, n_adc), dtype=np.complex128)
     # Accumulate voxel-splatted final & checkpoint magnetization across chunks
@@ -534,6 +760,10 @@ def run_moving_sequence_backend(
                 if equilibrium_active is None
                 else np.repeat(equilibrium_active[start:end], spins_per_voxel)
             )
+            c_parent_local = np.repeat(
+                np.arange(parent_count, dtype=np.int64), spins_per_voxel
+            )
+            c_vox_idx = np.repeat(active_voxel_indices[start:end], spins_per_voxel)
         else:
             c_pos = positions[start:end]
             c_r1 = r1_all[start:end]
@@ -545,6 +775,43 @@ def run_moving_sequence_backend(
             c_rx = rx_all[:, start:end] if has_spatial_rx else None
             c_m0 = m0_all[start:end]
             c_eq = None if equilibrium_active is None else equilibrium_active[start:end]
+            c_parent_local = np.arange(parent_count, dtype=np.int64)
+            c_vox_idx = active_voxel_indices[start:end]
+
+        (
+            c_pos,
+            c_r1,
+            c_r2,
+            c_df,
+            c_pd,
+            c_splat_w,
+            c_tx,
+            c_rx,
+            c_m0,
+            c_eq,
+            comp,
+            c_parent_local,
+        ) = _expand_single_pool_chunk(
+            c_pos=c_pos,
+            c_r1=c_r1,
+            c_r2=c_r2,
+            c_df=c_df,
+            c_subw=c_subw,
+            c_pd=c_pd,
+            c_tx=c_tx,
+            c_rx=c_rx,
+            c_m0=c_m0,
+            c_eq=c_eq,
+            parent_local_idx=c_parent_local,
+            vox_indices=c_vox_idx,
+            nvox=nvox,
+            voxel_volume_scale=(
+                float(phantom.voxel_volume_m3)
+                if signal_weighting == "voxel_volume"
+                else 1.0
+            ),
+            comp_motion=comp_motion,
+        )
 
         n_part = int(c_pos.shape[0])
         px = np.ascontiguousarray(c_pos[:, 0], dtype=np.float64)
@@ -553,7 +820,7 @@ def run_moving_sequence_backend(
         mx = np.ascontiguousarray(c_m0[:, 0].reshape(1, n_part), dtype=np.float64)
         my = np.ascontiguousarray(c_m0[:, 1].reshape(1, n_part), dtype=np.float64)
         mz = np.ascontiguousarray(c_m0[:, 2].reshape(1, n_part), dtype=np.float64)
-        comp = np.full(n_part, PARTICLE_STATIC, dtype=np.int32)
+        comp = np.ascontiguousarray(comp, dtype=np.int32)
         fin_px = np.empty(n_part, dtype=np.float64)
         fin_py = np.empty(n_part, dtype=np.float64)
         fin_pz = np.empty(n_part, dtype=np.float64)
@@ -658,12 +925,43 @@ def run_moving_sequence_backend(
         coil_signal += sig_re[0] + 1j * sig_im[0]
 
         if explicit_pos:
-            chunk_final = np.column_stack((mx[0], my[0], mz[0]))
-            final_active[start:end] = chunk_final
-            if n_checkpoints > 0:
-                checkpoints_active[:, start:end] = np.stack(
-                    (ckpt_mx[:, 0, :], ckpt_my[:, 0, :], ckpt_mz[:, 0, :]), axis=-1
-                ).astype(checkpoint_dtype, copy=False)
+            if n_part == parent_count:
+                final_active[start:end] = np.column_stack((mx[0], my[0], mz[0]))
+                if n_checkpoints > 0:
+                    checkpoints_active[:, start:end] = np.stack(
+                        (ckpt_mx[:, 0, :], ckpt_my[:, 0, :], ckpt_mz[:, 0, :]), axis=-1
+                    ).astype(checkpoint_dtype, copy=False)
+            else:
+                num_f = np.zeros((parent_count, 3), dtype=np.float64)
+                den_f = np.zeros(parent_count, dtype=np.float64)
+                ok_e = (comp != PARTICLE_UNBORN) & (comp != PARTICLE_EXITED)
+                if np.any(ok_e):
+                    pidx = c_parent_local[ok_e]
+                    we = c_splat_w[ok_e]
+                    np.add.at(num_f[:, 0], pidx, mx[0, ok_e] * we)
+                    np.add.at(num_f[:, 1], pidx, my[0, ok_e] * we)
+                    np.add.at(num_f[:, 2], pidx, mz[0, ok_e] * we)
+                    np.add.at(den_f, pidx, we)
+                    nz_e = den_f > 0.0
+                    num_f[nz_e] /= den_f[nz_e, None]
+                final_active[start:end] = num_f
+                for cidx in range(n_checkpoints):
+                    num_c = np.zeros((parent_count, 3), dtype=np.float64)
+                    den_c = np.zeros(parent_count, dtype=np.float64)
+                    cc = ckpt_comp[cidx]
+                    ok_c = (cc != PARTICLE_UNBORN) & (cc != PARTICLE_EXITED)
+                    if np.any(ok_c):
+                        pidx = c_parent_local[ok_c]
+                        we = c_splat_w[ok_c]
+                        np.add.at(num_c[:, 0], pidx, ckpt_mx[cidx, 0, ok_c] * we)
+                        np.add.at(num_c[:, 1], pidx, ckpt_my[cidx, 0, ok_c] * we)
+                        np.add.at(num_c[:, 2], pidx, ckpt_mz[cidx, 0, ok_c] * we)
+                        np.add.at(den_c, pidx, we)
+                        nz_c = den_c > 0.0
+                        num_c[nz_c] /= den_c[nz_c, None]
+                    checkpoints_active[cidx, start:end] = num_c.astype(
+                        checkpoint_dtype, copy=False
+                    )
         else:
             # Splat final particle states to 3D grid (weighted average per voxel)
             A = inv_affine_12.reshape(3, 4)
@@ -689,7 +987,7 @@ def run_moving_sequence_backend(
             )
             if np.any(ok):
                 fidx = (fi[ok] * ny + fj[ok]) * nz + fk[ok]
-                w = c_subw[ok]
+                w = c_splat_w[ok]
                 np.add.at(splat_final_num[0], fidx, mx[0, ok] * w)
                 np.add.at(splat_final_num[1], fidx, my[0, ok] * w)
                 np.add.at(splat_final_num[2], fidx, mz[0, ok] * w)
@@ -719,7 +1017,7 @@ def run_moving_sequence_backend(
                 )
                 if np.any(cok):
                     cfidx = (cfi[cok] * ny + cfj[cok]) * nz + cfk[cok]
-                    w = c_subw[cok]
+                    w = c_splat_w[cok]
                     np.add.at(splat_ckpt_num[cidx, 0], cfidx, ckpt_mx[cidx, 0, cok] * w)
                     np.add.at(splat_ckpt_num[cidx, 1], cfidx, ckpt_my[cidx, 0, cok] * w)
                     np.add.at(splat_ckpt_num[cidx, 2], cfidx, ckpt_mz[cidx, 0, cok] * w)
@@ -794,6 +1092,7 @@ def run_moving_sequence_backend(
         "motion_active": True,
         "motion_flags": int(comp_motion.flags),
         "motion_timestep_s": float(cfg.motion_timestep_s),
+        "idle_motion_timestep_s": cfg.idle_motion_timestep_s,
         "motion_seed": int(cfg.seed),
         "numerical_contract": (
             "mixed-ds" if actual_backend == "metal" else "strict-float64"
@@ -865,9 +1164,9 @@ def run_moving_dynamic_backend(
     nx, ny, nz = shape3
     nvox = nx * ny * nz
     npools = int(len(phantom.pools))
-    if npools > 6:
+    if npools > 8:
         raise ValueError(
-            f"moving multi-pool backend supports at most 6 pools, got {npools}"
+            f"moving multi-pool backend supports at most 8 pools, got {npools}"
         )
 
     n_adc = int(compiled.adc_times_s.size)
@@ -943,49 +1242,27 @@ def run_moving_dynamic_backend(
         grid_dict["vel_y"] = np.ascontiguousarray(vmap[..., 1], dtype=np.float64)
         grid_dict["vel_z"] = np.ascontiguousarray(vmap[..., 2], dtype=np.float64)
 
-    if motion.diffusion is not None:
-        if motion.diffusion.is_spatial:
-            grid_dict["diffusivity"] = _reshape_3d(
-                motion.diffusion.diffusivity_m2_s, shape3
-            )
-        if motion.diffusion.restricted_mask is not None:
-            grid_dict["restricted_mask"] = _reshape_3d(
-                motion.diffusion.restricted_mask, shape3, dtype=np.int32
-            )
+    _populate_diffusion_grid(grid_dict, motion.diffusion, shape3)
 
-    # Seed particles from vascular bolus (and/or initial non-zero voxel concentrations)
+    # Resolve vascular blood pool index (default 0, or matching blood_pool_name / "Blood water")
     vascular = motion.vascular
+    blood_pool_idx = 0
+    if vascular is not None and vascular.blood_pool_name is not None:
+        if vascular.blood_pool_name not in pool_names:
+            raise ValueError(
+                f"vascular.blood_pool_name={vascular.blood_pool_name!r} not in phantom pools {pool_names}"
+            )
+        blood_pool_idx = pool_names.index(vascular.blood_pool_name)
+    elif "Blood water" in pool_names:
+        blood_pool_idx = pool_names.index("Blood water")
+
+    # Seed particles from vascular bolus/prefill (and/or stationary tissue background)
     vessel_arrays = _pack_vascular_arrays(vascular) if vascular is not None else None
     voxel_volume_m3 = float(phantom.voxel_volume_m3)
+    n_stationary_particles = 0
+    n_vascular_particles = 0
 
-    if vascular is not None:
-        n_bolus = int(
-            cfg.num_particles
-            if cfg.num_particles is not None
-            else vascular.num_particles
-        )
-        seeded = vascular.seed_bolus_particles(
-            n_bolus,
-            seed=cfg.seed,
-            duration_s=float(compiled.duration_s),
-            voxel_volume_m3=voxel_volume_m3,
-        )
-        all_pos = seeded["positions_m"]
-        all_birth = seeded["birth_time_s"]
-        all_pol = seeded["init_polarization"]
-        all_w = seeded["weights"]
-        all_edge_id = seeded["edge_id"]
-        all_edge_s = seeded["edge_s_m"]
-        all_rnorm = seeded["radial_norm"]
-        all_azim = seeded["azimuth"]
-        all_comp = seeded["compartment"]
-        all_mx = np.zeros((npools, n_bolus), dtype=np.float64)
-        all_my = np.zeros((npools, n_bolus), dtype=np.float64)
-        all_mz = np.zeros((npools, n_bolus), dtype=np.float64)
-        all_mc = np.zeros((npools, n_bolus), dtype=np.float64)
-        total_dose_mol = float(seeded["total_dose_mol"])
-    else:
-        # Non-vascular dynamic moving-spin run (e.g. diffusing/flowing multi-pool phantom)
+    def _extract_initial_tissue_particles(*, exclude_blood_pool: bool):
         init_m = np.stack(
             [
                 np.asarray(
@@ -1007,8 +1284,116 @@ def run_moving_dynamic_backend(
             )
         else:
             init_c = init_m.copy()
+        if exclude_blood_pool:
+            if npools > 1:
+                init_m[blood_pool_idx, :] = 0.0
+                init_c[blood_pool_idx, :] = 0.0
+            elif hasattr(phantom, "vessel_mask") and phantom.vessel_mask is not None:
+                vmask = np.asarray(phantom.vessel_mask, dtype=bool).ravel()
+                if vmask.size == init_m.shape[1]:
+                    init_m[:, vmask] = 0.0
+                    init_c[:, vmask] = 0.0
         active_mask = np.any(init_m > 0.0, axis=0) | np.any(init_c > 0.0, axis=0)
         active_idx = np.flatnonzero(active_mask)
+        return init_m, init_c, active_idx
+
+    if vascular is not None:
+        n_bolus = int(
+            cfg.num_particles
+            if cfg.num_particles is not None
+            else vascular.num_particles
+        )
+        if vascular.prefill_vessels:
+            seeded = vascular.seed_prefilled_vessels(
+                n_bolus,
+                seed=cfg.seed,
+                voxel_volume_m3=voxel_volume_m3,
+            )
+            v_mx = np.zeros((npools, n_bolus), dtype=np.float64)
+            v_my = np.zeros((npools, n_bolus), dtype=np.float64)
+            v_mz = np.zeros((npools, n_bolus), dtype=np.float64)
+            v_mc = np.zeros((npools, n_bolus), dtype=np.float64)
+            eq_pol = float(phantom.equilibrium_polarization)
+            v_mc[blood_pool_idx, :] = seeded["weights"]
+            v_mz[blood_pool_idx, :] = seeded["weights"] * eq_pol
+        else:
+            seeded = vascular.seed_bolus_particles(
+                n_bolus,
+                seed=cfg.seed,
+                duration_s=float(compiled.duration_s),
+                voxel_volume_m3=voxel_volume_m3,
+            )
+            v_mx = np.zeros((npools, n_bolus), dtype=np.float64)
+            v_my = np.zeros((npools, n_bolus), dtype=np.float64)
+            v_mz = np.zeros((npools, n_bolus), dtype=np.float64)
+            v_mc = np.zeros((npools, n_bolus), dtype=np.float64)
+
+        n_vascular_particles = n_bolus
+        total_dose_mol = float(seeded["total_dose_mol"])
+
+        if vascular.include_stationary_tissue:
+            init_m, init_c, s_idx = _extract_initial_tissue_particles(
+                exclude_blood_pool=bool(
+                    vascular.prefill_vessels and vascular.stationary_exclude_vessels
+                )
+            )
+            n_stat = int(s_idx.size)
+            n_stationary_particles = n_stat
+            if n_stat > 0:
+                s_pos = np.ascontiguousarray(phantom.positions[s_idx], dtype=np.float64)
+                s_birth = np.full(n_stat, -1e30, dtype=np.float64)
+                s_pol = np.ones(n_stat, dtype=np.float64)
+                s_w = np.ones(n_stat, dtype=np.float64)
+                s_eid = np.zeros(n_stat, dtype=np.int32)
+                s_es = np.zeros(n_stat, dtype=np.float64)
+                s_rn = np.zeros(n_stat, dtype=np.float64)
+                s_az = np.zeros(n_stat, dtype=np.float64)
+                s_comp = np.full(n_stat, PARTICLE_STATIC, dtype=np.int32)
+                s_mx = np.zeros((npools, n_stat), dtype=np.float64)
+                s_my = np.zeros((npools, n_stat), dtype=np.float64)
+                s_mz = np.ascontiguousarray(init_m[:, s_idx], dtype=np.float64)
+                s_mc = np.ascontiguousarray(init_c[:, s_idx], dtype=np.float64)
+
+                all_pos = np.concatenate((s_pos, seeded["positions_m"]), axis=0)
+                all_birth = np.concatenate((s_birth, seeded["birth_time_s"]), axis=0)
+                all_pol = np.concatenate((s_pol, seeded["init_polarization"]), axis=0)
+                all_w = np.concatenate((s_w, seeded["weights"]), axis=0)
+                all_edge_id = np.concatenate((s_eid, seeded["edge_id"]), axis=0)
+                all_edge_s = np.concatenate((s_es, seeded["edge_s_m"]), axis=0)
+                all_rnorm = np.concatenate((s_rn, seeded["radial_norm"]), axis=0)
+                all_azim = np.concatenate((s_az, seeded["azimuth"]), axis=0)
+                all_comp = np.concatenate((s_comp, seeded["compartment"]), axis=0)
+                all_mx = np.concatenate((s_mx, v_mx), axis=1)
+                all_my = np.concatenate((s_my, v_my), axis=1)
+                all_mz = np.concatenate((s_mz, v_mz), axis=1)
+                all_mc = np.concatenate((s_mc, v_mc), axis=1)
+            else:
+                all_pos = seeded["positions_m"]
+                all_birth = seeded["birth_time_s"]
+                all_pol = seeded["init_polarization"]
+                all_w = seeded["weights"]
+                all_edge_id = seeded["edge_id"]
+                all_edge_s = seeded["edge_s_m"]
+                all_rnorm = seeded["radial_norm"]
+                all_azim = seeded["azimuth"]
+                all_comp = seeded["compartment"]
+                all_mx, all_my, all_mz, all_mc = v_mx, v_my, v_mz, v_mc
+        else:
+            all_pos = seeded["positions_m"]
+            all_birth = seeded["birth_time_s"]
+            all_pol = seeded["init_polarization"]
+            all_w = seeded["weights"]
+            all_edge_id = seeded["edge_id"]
+            all_edge_s = seeded["edge_s_m"]
+            all_rnorm = seeded["radial_norm"]
+            all_azim = seeded["azimuth"]
+            all_comp = seeded["compartment"]
+            all_mx, all_my, all_mz, all_mc = v_mx, v_my, v_mz, v_mc
+    else:
+        # Non-vascular dynamic moving-spin run (e.g. diffusing/flowing multi-pool phantom)
+        init_m, init_c, active_idx = _extract_initial_tissue_particles(
+            exclude_blood_pool=False
+        )
         if active_idx.size == 0:
             raise ValueError("dynamic moving-spin phantom has no active voxels")
         n_part_total = int(active_idx.size)
@@ -1020,11 +1405,57 @@ def run_moving_dynamic_backend(
         all_edge_s = None
         all_rnorm = None
         all_azim = None
-        all_comp = np.full(n_part_total, PARTICLE_STATIC, dtype=np.int32)
+        if motion.velocity is not None and motion.velocity.has_nonzero_motion:
+            if motion.velocity.stationary_mask is not None:
+                smask = _lookup_voxel_map(
+                    motion.velocity.stationary_mask,
+                    active_idx,
+                    nvox,
+                    "stationary_mask",
+                    bool,
+                )
+                all_comp = np.where(smask, PARTICLE_STATIC, PARTICLE_FLOW).astype(
+                    np.int32
+                )
+            else:
+                all_comp = np.full(n_part_total, PARTICLE_FLOW, dtype=np.int32)
+        else:
+            all_comp = np.full(n_part_total, PARTICLE_STATIC, dtype=np.int32)
         all_mx = np.zeros((npools, n_part_total), dtype=np.float64)
         all_my = np.zeros((npools, n_part_total), dtype=np.float64)
         all_mz = np.ascontiguousarray(init_m[:, active_idx], dtype=np.float64)
         all_mc = np.ascontiguousarray(init_c[:, active_idx], dtype=np.float64)
+
+        if motion.diffusion is not None and motion.diffusion.has_ivim:
+            f_ivim = _lookup_voxel_map(
+                motion.diffusion.perfusion_fraction,
+                active_idx,
+                nvox,
+                "perfusion_fraction",
+                np.float64,
+            )
+            is_stat = all_comp == PARTICLE_STATIC
+            t_idx = np.flatnonzero((~is_stat) | (f_ivim < 1.0))
+            p_idx = np.flatnonzero(is_stat & (f_ivim > 0.0))
+            if p_idx.size > 0:
+                idx_all = np.concatenate((t_idx, p_idx))
+                sc_t = np.where(is_stat[t_idx], 1.0 - f_ivim[t_idx], 1.0)
+                sc_p = f_ivim[p_idx]
+                sc_all = np.concatenate((sc_t, sc_p))
+                all_pos = all_pos[idx_all]
+                all_w = all_w[idx_all]
+                all_comp = np.concatenate(
+                    (
+                        all_comp[t_idx],
+                        np.full(p_idx.size, PARTICLE_IVIM_PSEUDO, dtype=np.int32),
+                    )
+                )
+                all_mx = all_mx[:, idx_all] * sc_all[None, :]
+                all_my = all_my[:, idx_all] * sc_all[None, :]
+                all_mz = all_mz[:, idx_all] * sc_all[None, :]
+                all_mc = all_mc[:, idx_all] * sc_all[None, :]
+
+        n_stationary_particles = int(np.sum(all_comp == PARTICLE_STATIC))
         total_dose_mol = float(np.sum(all_mc) * voxel_volume_m3)
 
     n_total = int(all_pos.shape[0])
@@ -1032,14 +1463,37 @@ def run_moving_dynamic_backend(
     demod_re = np.ascontiguousarray(compiled.adc_demodulation.real, dtype=np.float64)
     demod_im = np.ascontiguousarray(compiled.adc_demodulation.imag, dtype=np.float64)
 
+    # Disjoint single-pool fast path: when there is zero inter-pool conversion
+    # (kPL == kPA == 0, e.g. 8-pool 1H MousePerfusionPhantom) and every particle
+    # occupies at most one pool, group particles by pool and execute the lean
+    # FC_NPOOLS=1 kernel (~8-12x faster on Metal GPU and 8x less snapshot RAM).
+    can_use_disjoint_single_pool = False
+    pool_groups: list[tuple[int | None, np.ndarray]] = []
+    if npools > 1 and "conv_maps" not in grid_dict:
+        active_pools_per_part = np.sum((all_mc != 0.0) | (all_mz != 0.0), axis=0)
+        if int(np.max(active_pools_per_part)) <= 1:
+            can_use_disjoint_single_pool = True
+            mag_score = np.abs(all_mc) + np.abs(all_mz)
+            has_any = np.any(mag_score > 0.0, axis=0)
+            part_pool_id = np.where(
+                has_any, np.argmax(mag_score, axis=0), blood_pool_idx
+            ).astype(np.int32)
+            for pid in range(npools):
+                p_sel = np.flatnonzero(part_pool_id == pid)
+                if p_sel.size > 0:
+                    pool_groups.append((pid, p_sel))
+    if not can_use_disjoint_single_pool:
+        pool_groups.append((None, np.arange(n_total, dtype=np.int64)))
+
     interactive = progress_callback is not None or preview_callback is not None
-    chunk_size = min(
+    eff_npools = 1 if can_use_disjoint_single_pool else npools
+    chunk_size = _compute_moving_chunk_size(
         n_total,
-        (
-            _DEFAULT_CHUNK_PARTICLES_INTERACTIVE
-            if interactive
-            else _DEFAULT_CHUNK_PARTICLES_BATCH
-        ),
+        bytecode=bytecode,
+        effective_npools=eff_npools,
+        actual_backend=actual_backend,
+        interactive=interactive,
+        spins_per_voxel=1,
     )
 
     species_signal_full = np.zeros((npools, n_rx_coils, n_adc), dtype=np.complex128)
@@ -1060,9 +1514,14 @@ def run_moving_dynamic_backend(
             if actual_backend == "metal"
             else f"Float64 CPU Moving-Spin ({num_threads} thread(s))"
         )
+        fast_note = (
+            f", disjoint 1-pool fast path across {len(pool_groups)} active pool(s)"
+            if can_use_disjoint_single_pool
+            else ""
+        )
         status_callback(
             f"Running {bytecode.n_ops:,} ops across {n_total:,} Lagrangian particles "
-            f"({npools} pool(s)) on {dev_label}…"
+            f"({npools} pool(s){fast_note}) on {dev_label}…"
         )
     if progress_callback is not None:
         progress_callback(0, n_total)
@@ -1070,205 +1529,322 @@ def run_moving_dynamic_backend(
     kernel_total_s = 0.0
     gpu_total_s = 0.0
     chunks_executed = 0
+    completed_particles = 0
+    full_pool_chem_hz = grid_dict.get("pool_chem_hz")
 
-    for start in range(0, n_total, chunk_size):
-        if cancel_callback is not None and cancel_callback():
-            raise RuntimeError("sequence simulation cancelled")
-        end = min(n_total, start + chunk_size)
-        nc = end - start
-
-        px = np.ascontiguousarray(all_pos[start:end, 0], dtype=np.float64)
-        py = np.ascontiguousarray(all_pos[start:end, 1], dtype=np.float64)
-        pz = np.ascontiguousarray(all_pos[start:end, 2], dtype=np.float64)
-        mx = np.ascontiguousarray(all_mx[:, start:end], dtype=np.float64)
-        my = np.ascontiguousarray(all_my[:, start:end], dtype=np.float64)
-        mz = np.ascontiguousarray(all_mz[:, start:end], dtype=np.float64)
-        mc = np.ascontiguousarray(all_mc[:, start:end], dtype=np.float64)
-        comp = np.ascontiguousarray(all_comp[start:end], dtype=np.int32)
-        fin_px = np.empty(nc, dtype=np.float64)
-        fin_py = np.empty(nc, dtype=np.float64)
-        fin_pz = np.empty(nc, dtype=np.float64)
-
-        sig_re = np.zeros((npools, n_rx_coils, n_adc), dtype=np.float64)
-        sig_im = np.zeros((npools, n_rx_coils, n_adc), dtype=np.float64)
-
-        if n_checkpoints > 0:
-            ckpt_mx = np.empty((n_checkpoints, npools, nc), dtype=np.float64)
-            ckpt_my = np.empty((n_checkpoints, npools, nc), dtype=np.float64)
-            ckpt_mz = np.empty((n_checkpoints, npools, nc), dtype=np.float64)
-            ckpt_mc = np.empty((n_checkpoints, npools, nc), dtype=np.float64)
-            ckpt_px = np.empty((n_checkpoints, nc), dtype=np.float64)
-            ckpt_py = np.empty((n_checkpoints, nc), dtype=np.float64)
-            ckpt_pz = np.empty((n_checkpoints, nc), dtype=np.float64)
-            ckpt_comp = np.empty((n_checkpoints, nc), dtype=np.int32)
-        else:
-            ckpt_mx = ckpt_my = ckpt_mz = ckpt_mc = None
-            ckpt_px = ckpt_py = ckpt_pz = ckpt_comp = None
-
-        motion_dict = _build_motion_dict(
-            motion,
-            config=cfg,
-            bounds_min=bmin,
-            bounds_max=bmax,
-            particle_id_offset=start,
-            vessel_arrays=vessel_arrays,
-        )
-
-        payload = {
-            "npools": npools,
-            "track_conc": True,
-            "ncoils": n_rx_coils,
-            "use_grid_fields": True,
-            "conversion_start_s": float(
-                phantom.conversion_start_on_sequence_timeline_s
-            ),
-            "pool_r1": pool_r1,
-            "pool_r2": pool_r2,
-            "pool_offset_hz": pool_offsets,
-            "equilibrium": float(phantom.equilibrium_polarization),
-            "num_threads": max(1, int(num_threads)),
-            "px": px,
-            "py": py,
-            "pz": pz,
-            "weight": np.ascontiguousarray(all_w[start:end], dtype=np.float64),
-            "birth_time_s": (
-                None
-                if all_birth is None
-                else np.ascontiguousarray(all_birth[start:end], dtype=np.float64)
-            ),
-            "init_pol": (
-                None
-                if all_pol is None
-                else np.ascontiguousarray(all_pol[start:end], dtype=np.float64)
-            ),
-            "edge_id": (
-                None
-                if all_edge_id is None
-                else np.ascontiguousarray(all_edge_id[start:end], dtype=np.int32)
-            ),
-            "edge_s_m": (
-                None
-                if all_edge_s is None
-                else np.ascontiguousarray(all_edge_s[start:end], dtype=np.float64)
-            ),
-            "radial_norm": (
-                None
-                if all_rnorm is None
-                else np.ascontiguousarray(all_rnorm[start:end], dtype=np.float64)
-            ),
-            "azimuth": (
-                None
-                if all_azim is None
-                else np.ascontiguousarray(all_azim[start:end], dtype=np.float64)
-            ),
-            "compartment": comp,
-            "mx": mx,
-            "my": my,
-            "mz": mz,
-            "mc": mc,
-            "ops": bytecode.ops,
-            "op_t_start_s": bytecode.op_t_start_s,
-            "rf_steps": bytecode.rf_steps,
-            "nadc": n_adc,
-            "adc_demod_re": demod_re,
-            "adc_demod_im": demod_im,
-            "sig_re": sig_re,
-            "sig_im": sig_im,
-            "ncheckpoints": n_checkpoints,
-            "ckpt_mx": ckpt_mx,
-            "ckpt_my": ckpt_my,
-            "ckpt_mz": ckpt_mz,
-            "ckpt_mc": ckpt_mc,
-            "ckpt_px": ckpt_px,
-            "ckpt_py": ckpt_py,
-            "ckpt_pz": ckpt_pz,
-            "ckpt_comp": ckpt_comp,
-            "final_phys_px": fin_px,
-            "final_phys_py": fin_py,
-            "final_phys_pz": fin_pz,
-            "grid": grid_dict,
-            "motion": motion_dict,
-        }
-
-        k_started = perf_counter()
-        if actual_backend == "metal":
-            gpu_s = runner_fn(payload)
-            gpu_total_s += float(gpu_s)
-        else:
-            runner_fn(payload)
-        kernel_total_s += perf_counter() - k_started
-        chunks_executed += 1
-
-        species_signal_full += (sig_re + 1j * sig_im) * signal_scale
-
-        # Splat final pool magnetization (sum = molar magnetization density in voxel!)
-        m_stack = np.stack((mx, my, mz), axis=1)  # (npools, 3, nc)
-        final_pool_grid += _splat_particles_to_grid(
-            fin_px, fin_py, fin_pz, m_stack, comp, inv_affine_12, shape3, average=False
-        )
-        final_conc_grid += _splat_particles_to_grid(
-            fin_px, fin_py, fin_pz, mc, comp, inv_affine_12, shape3, average=False
-        )
-
-        for cidx in range(n_checkpoints):
-            cm_stack = np.stack((ckpt_mx[cidx], ckpt_my[cidx], ckpt_mz[cidx]), axis=1)
-            ckpt_pool_grid[cidx] += _splat_particles_to_grid(
-                ckpt_px[cidx],
-                ckpt_py[cidx],
-                ckpt_pz[cidx],
-                cm_stack,
-                ckpt_comp[cidx],
-                inv_affine_12,
-                shape3,
-                average=False,
-            )
-            ckpt_conc_grid[cidx] += _splat_particles_to_grid(
-                ckpt_px[cidx],
-                ckpt_py[cidx],
-                ckpt_pz[cidx],
-                ckpt_mc[cidx],
-                ckpt_comp[cidx],
-                inv_affine_12,
-                shape3,
-                average=False,
-            )
-
-        if cfg.return_particle_snapshots:
-            if n_checkpoints > 0:
-                pos_c = np.concatenate(
-                    (
-                        np.stack((ckpt_px, ckpt_py, ckpt_pz), axis=-1),
-                        np.stack((fin_px, fin_py, fin_pz), axis=-1)[None, :, :],
+    for group_pid, group_idx in pool_groups:
+        g_len = int(group_idx.size)
+        g_chunk = min(g_len, chunk_size)
+        run_npools = 1 if group_pid is not None else npools
+        if group_pid is not None:
+            run_pool_r1 = [pool_r1[group_pid]]
+            run_pool_r2 = [pool_r2[group_pid]]
+            run_pool_offsets = [pool_offsets[group_pid]]
+            run_blood_pool_idx = 0
+            if full_pool_chem_hz is not None:
+                run_grid_dict = {
+                    **grid_dict,
+                    "pool_chem_hz": np.ascontiguousarray(
+                        full_pool_chem_hz[group_pid : group_pid + 1], dtype=np.float64
                     ),
-                    axis=0,
-                )
-                mag_c = np.concatenate(
-                    (
-                        np.stack((ckpt_mx, ckpt_my, ckpt_mz), axis=-1),
-                        np.stack((mx, my, mz), axis=-1)[None, :, :, :],
-                    ),
-                    axis=0,
-                )
-                conc_c = np.concatenate((ckpt_mc, mc[None, :, :]), axis=0)
-                comp_c = np.concatenate((ckpt_comp, comp[None, :]), axis=0)
+                }
             else:
-                pos_c = np.stack((fin_px, fin_py, fin_pz), axis=-1)[None, :, :]
-                mag_c = np.stack((mx, my, mz), axis=-1)[None, :, :, :]
-                conc_c = mc[None, :, :]
-                comp_c = comp[None, :]
-            snap_pos_chunks.append(pos_c)
-            snap_mag_chunks.append(mag_c)
-            snap_conc_chunks.append(conc_c)
-            snap_comp_chunks.append(comp_c)
-            snap_w_chunks.append(all_w[start:end])
+                run_grid_dict = grid_dict
+        else:
+            run_pool_r1 = pool_r1
+            run_pool_r2 = pool_r2
+            run_pool_offsets = pool_offsets
+            run_blood_pool_idx = blood_pool_idx
+            run_grid_dict = grid_dict
 
-        if progress_callback is not None:
-            progress_callback(end, n_total)
-        if preview_callback is not None:
-            comb = species_signal_full.sum(axis=0)
-            preview_callback(
-                end / n_total, np.array(comb[0] if n_rx_coils == 1 else comb, copy=True)
+        for g_start in range(0, g_len, g_chunk):
+            if cancel_callback is not None and cancel_callback():
+                raise RuntimeError("sequence simulation cancelled")
+            g_end = min(g_len, g_start + g_chunk)
+            sel = group_idx[g_start:g_end]
+            nc = int(sel.size)
+
+            px = np.ascontiguousarray(all_pos[sel, 0], dtype=np.float64)
+            py = np.ascontiguousarray(all_pos[sel, 1], dtype=np.float64)
+            pz = np.ascontiguousarray(all_pos[sel, 2], dtype=np.float64)
+            if group_pid is not None:
+                mx = np.ascontiguousarray(
+                    all_mx[group_pid : group_pid + 1, sel], dtype=np.float64
+                )
+                my = np.ascontiguousarray(
+                    all_my[group_pid : group_pid + 1, sel], dtype=np.float64
+                )
+                mz = np.ascontiguousarray(
+                    all_mz[group_pid : group_pid + 1, sel], dtype=np.float64
+                )
+                mc = np.ascontiguousarray(
+                    all_mc[group_pid : group_pid + 1, sel], dtype=np.float64
+                )
+            else:
+                mx = np.ascontiguousarray(all_mx[:, sel], dtype=np.float64)
+                my = np.ascontiguousarray(all_my[:, sel], dtype=np.float64)
+                mz = np.ascontiguousarray(all_mz[:, sel], dtype=np.float64)
+                mc = np.ascontiguousarray(all_mc[:, sel], dtype=np.float64)
+            comp = np.ascontiguousarray(all_comp[sel], dtype=np.int32)
+            fin_px = np.empty(nc, dtype=np.float64)
+            fin_py = np.empty(nc, dtype=np.float64)
+            fin_pz = np.empty(nc, dtype=np.float64)
+
+            sig_re = np.zeros((run_npools, n_rx_coils, n_adc), dtype=np.float64)
+            sig_im = np.zeros((run_npools, n_rx_coils, n_adc), dtype=np.float64)
+
+            if n_checkpoints > 0:
+                ckpt_mx = np.empty((n_checkpoints, run_npools, nc), dtype=np.float64)
+                ckpt_my = np.empty((n_checkpoints, run_npools, nc), dtype=np.float64)
+                ckpt_mz = np.empty((n_checkpoints, run_npools, nc), dtype=np.float64)
+                ckpt_mc = np.empty((n_checkpoints, run_npools, nc), dtype=np.float64)
+                ckpt_px = np.empty((n_checkpoints, nc), dtype=np.float64)
+                ckpt_py = np.empty((n_checkpoints, nc), dtype=np.float64)
+                ckpt_pz = np.empty((n_checkpoints, nc), dtype=np.float64)
+                ckpt_comp = np.empty((n_checkpoints, nc), dtype=np.int32)
+            else:
+                ckpt_mx = ckpt_my = ckpt_mz = ckpt_mc = None
+                ckpt_px = ckpt_py = ckpt_pz = ckpt_comp = None
+
+            motion_dict = _build_motion_dict(
+                motion,
+                config=cfg,
+                bounds_min=bmin,
+                bounds_max=bmax,
+                particle_id_offset=completed_particles,
+                vessel_arrays=vessel_arrays,
+                blood_pool_idx=run_blood_pool_idx,
             )
+
+            payload = {
+                "npools": run_npools,
+                "track_conc": True,
+                "ncoils": n_rx_coils,
+                "use_grid_fields": True,
+                "conversion_start_s": float(
+                    phantom.conversion_start_on_sequence_timeline_s
+                ),
+                "pool_r1": run_pool_r1,
+                "pool_r2": run_pool_r2,
+                "pool_offset_hz": run_pool_offsets,
+                "equilibrium": float(phantom.equilibrium_polarization),
+                "num_threads": max(1, int(num_threads)),
+                "px": px,
+                "py": py,
+                "pz": pz,
+                "weight": np.ascontiguousarray(all_w[sel], dtype=np.float64),
+                "birth_time_s": (
+                    None
+                    if all_birth is None
+                    else np.ascontiguousarray(all_birth[sel], dtype=np.float64)
+                ),
+                "init_pol": (
+                    None
+                    if all_pol is None
+                    else np.ascontiguousarray(all_pol[sel], dtype=np.float64)
+                ),
+                "edge_id": (
+                    None
+                    if all_edge_id is None
+                    else np.ascontiguousarray(all_edge_id[sel], dtype=np.int32)
+                ),
+                "edge_s_m": (
+                    None
+                    if all_edge_s is None
+                    else np.ascontiguousarray(all_edge_s[sel], dtype=np.float64)
+                ),
+                "radial_norm": (
+                    None
+                    if all_rnorm is None
+                    else np.ascontiguousarray(all_rnorm[sel], dtype=np.float64)
+                ),
+                "azimuth": (
+                    None
+                    if all_azim is None
+                    else np.ascontiguousarray(all_azim[sel], dtype=np.float64)
+                ),
+                "compartment": comp,
+                "mx": mx,
+                "my": my,
+                "mz": mz,
+                "mc": mc,
+                "ops": bytecode.ops,
+                "op_t_start_s": bytecode.op_t_start_s,
+                "rf_steps": bytecode.rf_steps,
+                "nadc": n_adc,
+                "adc_demod_re": demod_re,
+                "adc_demod_im": demod_im,
+                "sig_re": sig_re,
+                "sig_im": sig_im,
+                "ncheckpoints": n_checkpoints,
+                "ckpt_mx": ckpt_mx,
+                "ckpt_my": ckpt_my,
+                "ckpt_mz": ckpt_mz,
+                "ckpt_mc": ckpt_mc,
+                "ckpt_px": ckpt_px,
+                "ckpt_py": ckpt_py,
+                "ckpt_pz": ckpt_pz,
+                "ckpt_comp": ckpt_comp,
+                "final_phys_px": fin_px,
+                "final_phys_py": fin_py,
+                "final_phys_pz": fin_pz,
+                "grid": run_grid_dict,
+                "motion": motion_dict,
+            }
+
+            k_started = perf_counter()
+            if actual_backend == "metal":
+                gpu_s = runner_fn(payload)
+                gpu_total_s += float(gpu_s)
+            else:
+                runner_fn(payload)
+            kernel_total_s += perf_counter() - k_started
+            chunks_executed += 1
+            completed_particles += nc
+
+            if group_pid is not None:
+                species_signal_full[group_pid] += (
+                    sig_re[0] + 1j * sig_im[0]
+                ) * signal_scale
+                m_stack = np.stack((mx[0], my[0], mz[0]), axis=0)  # (3, nc)
+                final_pool_grid[group_pid] += _splat_particles_to_grid(
+                    fin_px,
+                    fin_py,
+                    fin_pz,
+                    m_stack,
+                    comp,
+                    inv_affine_12,
+                    shape3,
+                    average=False,
+                )
+                final_conc_grid[group_pid] += _splat_particles_to_grid(
+                    fin_px,
+                    fin_py,
+                    fin_pz,
+                    mc[0],
+                    comp,
+                    inv_affine_12,
+                    shape3,
+                    average=False,
+                )
+                for cidx in range(n_checkpoints):
+                    cm_stack = np.stack(
+                        (ckpt_mx[cidx, 0], ckpt_my[cidx, 0], ckpt_mz[cidx, 0]), axis=0
+                    )
+                    ckpt_pool_grid[cidx, group_pid] += _splat_particles_to_grid(
+                        ckpt_px[cidx],
+                        ckpt_py[cidx],
+                        ckpt_pz[cidx],
+                        cm_stack,
+                        ckpt_comp[cidx],
+                        inv_affine_12,
+                        shape3,
+                        average=False,
+                    )
+                    ckpt_conc_grid[cidx, group_pid] += _splat_particles_to_grid(
+                        ckpt_px[cidx],
+                        ckpt_py[cidx],
+                        ckpt_pz[cidx],
+                        ckpt_mc[cidx, 0],
+                        ckpt_comp[cidx],
+                        inv_affine_12,
+                        shape3,
+                        average=False,
+                    )
+            else:
+                species_signal_full += (sig_re + 1j * sig_im) * signal_scale
+                m_stack = np.stack((mx, my, mz), axis=1)  # (npools, 3, nc)
+                final_pool_grid += _splat_particles_to_grid(
+                    fin_px,
+                    fin_py,
+                    fin_pz,
+                    m_stack,
+                    comp,
+                    inv_affine_12,
+                    shape3,
+                    average=False,
+                )
+                final_conc_grid += _splat_particles_to_grid(
+                    fin_px,
+                    fin_py,
+                    fin_pz,
+                    mc,
+                    comp,
+                    inv_affine_12,
+                    shape3,
+                    average=False,
+                )
+                for cidx in range(n_checkpoints):
+                    cm_stack = np.stack(
+                        (ckpt_mx[cidx], ckpt_my[cidx], ckpt_mz[cidx]), axis=1
+                    )
+                    ckpt_pool_grid[cidx] += _splat_particles_to_grid(
+                        ckpt_px[cidx],
+                        ckpt_py[cidx],
+                        ckpt_pz[cidx],
+                        cm_stack,
+                        ckpt_comp[cidx],
+                        inv_affine_12,
+                        shape3,
+                        average=False,
+                    )
+                    ckpt_conc_grid[cidx] += _splat_particles_to_grid(
+                        ckpt_px[cidx],
+                        ckpt_py[cidx],
+                        ckpt_pz[cidx],
+                        ckpt_mc[cidx],
+                        ckpt_comp[cidx],
+                        inv_affine_12,
+                        shape3,
+                        average=False,
+                    )
+
+            if cfg.return_particle_snapshots:
+                if n_checkpoints > 0:
+                    pos_c = np.concatenate(
+                        (
+                            np.stack((ckpt_px, ckpt_py, ckpt_pz), axis=-1),
+                            np.stack((fin_px, fin_py, fin_pz), axis=-1)[None, :, :],
+                        ),
+                        axis=0,
+                    )
+                    mag_1 = np.concatenate(
+                        (
+                            np.stack((ckpt_mx, ckpt_my, ckpt_mz), axis=-1),
+                            np.stack((mx, my, mz), axis=-1)[None, :, :, :],
+                        ),
+                        axis=0,
+                    )
+                    conc_1 = np.concatenate((ckpt_mc, mc[None, :, :]), axis=0)
+                    comp_c = np.concatenate((ckpt_comp, comp[None, :]), axis=0)
+                else:
+                    pos_c = np.stack((fin_px, fin_py, fin_pz), axis=-1)[None, :, :]
+                    mag_1 = np.stack((mx, my, mz), axis=-1)[None, :, :, :]
+                    conc_1 = mc[None, :, :]
+                    comp_c = comp[None, :]
+                if group_pid is not None:
+                    n_sn = pos_c.shape[0]
+                    mag_c = np.zeros((n_sn, npools, nc, 3), dtype=np.float64)
+                    conc_c = np.zeros((n_sn, npools, nc), dtype=np.float64)
+                    mag_c[:, group_pid, :, :] = mag_1[:, 0, :, :]
+                    conc_c[:, group_pid, :] = conc_1[:, 0, :]
+                else:
+                    mag_c = mag_1
+                    conc_c = conc_1
+                snap_pos_chunks.append(pos_c)
+                snap_mag_chunks.append(mag_c)
+                snap_conc_chunks.append(conc_c)
+                snap_comp_chunks.append(comp_c)
+                snap_w_chunks.append(all_w[sel])
+
+            if progress_callback is not None:
+                progress_callback(completed_particles, n_total)
+            if preview_callback is not None:
+                comb = species_signal_full.sum(axis=0)
+                preview_callback(
+                    completed_particles / n_total,
+                    np.array(comb[0] if n_rx_coils == 1 else comb, copy=True),
+                )
 
     # Transpose (npools, 3, nx, ny, nz) -> (npools, nx, ny, nz, 3) to match SequenceSimulationResult
     final_pool = np.moveaxis(final_pool_grid, 1, -1)
@@ -1325,9 +1901,13 @@ def run_moving_dynamic_backend(
         "motion_active": True,
         "motion_flags": int(motion.flags),
         "motion_timestep_s": float(cfg.motion_timestep_s),
+        "idle_motion_timestep_s": cfg.idle_motion_timestep_s,
         "motion_seed": int(cfg.seed),
         "n_simulated_spins": int(n_total),
         "n_lagrangian_particles": int(n_total),
+        "n_stationary_particles": int(n_stationary_particles),
+        "n_vascular_particles": int(n_vascular_particles),
+        "blood_pool_index": int(blood_pool_idx),
         "total_injected_dose_mol": float(total_dose_mol),
         "pool_names": pool_names,
         "pool_frequency_offsets_hz": tuple(pool_offsets),
@@ -1338,6 +1918,7 @@ def run_moving_dynamic_backend(
         "bytecode_compile_s": float(bytecode_compile_s),
         "moving_kernel_s": float(kernel_total_s),
         "moving_chunks": int(chunks_executed),
+        "disjoint_single_pool_fast_path": bool(can_use_disjoint_single_pool),
         "final_pool_concentration": final_conc_grid,
         "checkpoint_pool_concentration": ckpt_conc_grid if n_checkpoints > 0 else None,
         "breathing_model": (

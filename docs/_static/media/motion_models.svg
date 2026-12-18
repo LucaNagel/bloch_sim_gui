@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 430" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+  <defs>
+    <filter id="cardshadow" x="-4%" y="-6%" width="108%" height="114%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0f172a" flood-opacity="0.07"/>
+    </filter>
+  </defs>
+
+  <rect width="980" height="430" rx="14" fill="#f8fafc"/>
+  <text x="490" y="34" text-anchor="middle" font-size="18" font-weight="700" fill="#0f172a">Composable Spin Motion Models (CompositeMotion)</text>
+  <text x="490" y="54" text-anchor="middle" font-size="12" fill="#475569">Every model runs identically on the Float64 CPU oracle and the Apple Silicon Metal GPU kernel</text>
+
+  <!-- 4 Cards -->
+  <g filter="url(#cardshadow)">
+    <!-- Velocity -->
+    <rect x="28" y="76" width="220" height="215" rx="10" fill="#ffffff" stroke="#0284c7" stroke-width="2"/>
+    <rect x="28" y="76" width="220" height="36" rx="10" fill="#e0f2fe"/>
+    <text x="138" y="99" text-anchor="middle" font-size="13" font-weight="700" fill="#0369a1">VelocityFieldMotion</text>
+    <text x="42" y="132" font-size="11.5" font-weight="600" fill="#0f172a">Deterministic Flow (RK2)</text>
+    <text x="42" y="152" font-size="11" fill="#475569">• Constant plug flow v</text>
+    <text x="42" y="170" font-size="11" fill="#475569">• Analytic Poiseuille tube</text>
+    <text x="42" y="188" font-size="11" fill="#475569">• Arbitrary 3D velocity map</text>
+    <text x="42" y="206" font-size="11" fill="#475569">• Pulsatility waveform</text>
+    <text x="42" y="224" font-size="11" fill="#475569">• Boundaries: periodic / open</text>
+    <text x="42" y="242" font-size="11" font-weight="600" fill="#0369a1">• Hybrid TOF &amp; ASL:</text>
+    <text x="48" y="259" font-size="10.5" fill="#475569">stationary_mask or</text>
+    <text x="48" y="274" font-size="10.5" fill="#475569">HybridTissueBloodSpec</text>
+
+    <!-- Diffusion -->
+    <rect x="264" y="76" width="220" height="215" rx="10" fill="#ffffff" stroke="#7c3aed" stroke-width="2"/>
+    <rect x="264" y="76" width="220" height="36" rx="10" fill="#ede9fe"/>
+    <text x="374" y="99" text-anchor="middle" font-size="13" font-weight="700" fill="#6d28d9">DiffusionMotion</text>
+    <text x="278" y="132" font-size="11.5" font-weight="600" fill="#0f172a">Brownian Random Walk</text>
+    <text x="278" y="152" font-size="11" fill="#475569">• Isotropic ADC (scalar / 3D)</text>
+    <text x="278" y="170" font-size="11" fill="#475569">• Anisotropic 3×3 DTI tensor</text>
+    <text x="284" y="186" font-size="10.5" fill="#64748b">(Cholesky + Wiener bridge)</text>
+    <text x="278" y="206" font-size="11" fill="#475569">• Semi-permeable barriers</text>
+    <text x="284" y="222" font-size="10.5" fill="#64748b">(p_trans or permeability κ)</text>
+    <text x="278" y="242" font-size="11" font-weight="600" fill="#6d28d9">• Bi-exponential IVIM:</text>
+    <text x="284" y="259" font-size="10.5" fill="#475569">(1-f) exp(-bD) + f exp(-bD*)</text>
+    <text x="284" y="274" font-size="10.5" fill="#475569">(also supports IVIM-DTI)</text>
+
+    <!-- Breathing -->
+    <rect x="500" y="76" width="220" height="215" rx="10" fill="#ffffff" stroke="#d97706" stroke-width="2"/>
+    <rect x="500" y="76" width="220" height="36" rx="10" fill="#fef3c7"/>
+    <text x="610" y="99" text-anchor="middle" font-size="13" font-weight="700" fill="#b45309">BreathingMotion</text>
+    <text x="514" y="132" font-size="11.5" font-weight="600" fill="#0f172a">Respiratory Deformation</text>
+    <text x="514" y="152" font-size="11" fill="#475569">• Smooth sinusoidal field</text>
+    <text x="514" y="170" font-size="11" fill="#475569">• Configurable rate (Hz),</text>
+    <text x="520" y="186" font-size="11" fill="#475569">3D amplitude &amp; phase</text>
+    <text x="514" y="206" font-size="11" fill="#475569">• Optional Gaussian spatial</text>
+    <text x="520" y="222" font-size="11" fill="#475569">envelope along any axis</text>
+    <text x="514" y="246" font-size="10.5" fill="#64748b">Evaluated at every RF, gradient,</text>
+    <text x="514" y="262" font-size="10.5" fill="#64748b">B0, Tx/Rx and ADC event</text>
+
+    <!-- Vascular -->
+    <rect x="736" y="76" width="216" height="215" rx="10" fill="#ffffff" stroke="#dc2626" stroke-width="2"/>
+    <rect x="736" y="76" width="216" height="36" rx="10" fill="#fee2e2"/>
+    <text x="844" y="99" text-anchor="middle" font-size="13" font-weight="700" fill="#b91c1c">VascularPerfusionMotion</text>
+    <text x="750" y="132" font-size="11.5" font-weight="600" fill="#0f172a">3D Vascular Tree &amp; Organs</text>
+    <text x="750" y="152" font-size="11" fill="#475569">• Centerline vessel advection</text>
+    <text x="750" y="170" font-size="11" fill="#475569">• Exact CTMC capillary bed</text>
+    <text x="756" y="186" font-size="10.5" fill="#64748b">Vessel → Capillary → Tissue</text>
+    <text x="750" y="206" font-size="11" fill="#475569">• Tissue metabolism (kPL/kPA)</text>
+    <text x="750" y="224" font-size="11" fill="#475569">• Venous return / recirculation</text>
+    <text x="750" y="244" font-size="11" font-weight="600" fill="#b91c1c">• 1H Hybrid Mode:</text>
+    <text x="756" y="260" font-size="10.5" fill="#475569">Prefilled vessels + stationary</text>
+    <text x="756" y="275" font-size="10.5" fill="#475569">organ water (1H TOF &amp; ASL)</text>
+  </g>
+
+  <!-- Bottom strip: Eulerian vs Lagrangian -->
+  <g filter="url(#cardshadow)">
+    <rect x="28" y="314" width="456" height="92" rx="10" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+    <text x="48" y="338" font-size="13" font-weight="700" fill="#334155">Eulerian Transport (Delayed Local Source)</text>
+    <text x="48" y="358" font-size="11.5" fill="#475569">Fixed 3D voxels · Concentration C(x, t) arrives via local inflow curve.</text>
+    <text x="48" y="376" font-size="11.5" fill="#475569">Best for: fast 13C/19F kinetic maps when flow phase &amp; inflow refresh</text>
+    <text x="48" y="393" font-size="11.5" fill="#475569">are not required.</text>
+
+    <rect x="500" y="314" width="452" height="92" rx="10" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.8"/>
+    <text x="520" y="338" font-size="13" font-weight="700" fill="#0f766e">Lagrangian Transport (Moving Spin Packets)</text>
+    <text x="520" y="358" font-size="11.5" fill="#334155">Particles move continuously along vessels and tissue with full RF memory.</text>
+    <text x="520" y="376" font-size="11.5" fill="#334155">Best for: 1H TOF angiography, ASL, phase-contrast flow, DTI/IVIM,</text>
+    <text x="520" y="393" font-size="11.5" fill="#334155">respiratory artifacts, and downstream RF-saturation studies.</text>
+  </g>
+</svg>

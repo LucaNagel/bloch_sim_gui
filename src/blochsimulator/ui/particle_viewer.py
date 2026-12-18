@@ -40,6 +40,8 @@ from PyQt5.QtWidgets import (
 from ..motion import (
     PARTICLE_CAPILLARY,
     PARTICLE_EXITED,
+    PARTICLE_FLOW,
+    PARTICLE_IVIM_PSEUDO,
     PARTICLE_STATIC,
     PARTICLE_TISSUE,
     PARTICLE_UNBORN,
@@ -61,6 +63,8 @@ COMPARTMENT_SPECS: Tuple[Tuple[int, str, Tuple[int, int, int, int], bool], ...] 
     (PARTICLE_VESSEL, "Vessel", (240, 55, 55, 220), True),
     (PARTICLE_CAPILLARY, "Capillary", (242, 142, 43, 220), True),
     (PARTICLE_TISSUE, "Tissue", (89, 161, 79, 220), True),
+    (PARTICLE_FLOW, "Flow", (38, 198, 218, 220), True),
+    (PARTICLE_IVIM_PSEUDO, "IVIM", (171, 71, 188, 220), True),
     (PARTICLE_STATIC, "Static", (158, 158, 158, 190), True),
     (PARTICLE_EXITED, "Exited", (78, 121, 167, 175), True),
     (PARTICLE_UNBORN, "Unborn", (130, 130, 150, 90), False),
@@ -70,7 +74,7 @@ COMPARTMENT_SPEC_BY_CODE = {
     code: spec for spec in COMPARTMENT_SPECS for code in (spec[0],)
 }
 
-# Distinct palette for dominant metabolic pool colouring (e.g., Pyr / Lac / Ala).
+# Distinct palette for dominant metabolic pool colouring (up to 8 pools).
 POOL_COLORS_U8: Tuple[Tuple[int, int, int, int], ...] = (
     (66, 165, 245, 220),
     (239, 83, 80, 220),
@@ -78,6 +82,8 @@ POOL_COLORS_U8: Tuple[Tuple[int, int, int, int], ...] = (
     (255, 167, 38, 220),
     (171, 71, 188, 220),
     (38, 198, 218, 220),
+    (255, 213, 79, 220),
+    (141, 110, 99, 220),
 )
 
 

@@ -191,14 +191,20 @@ def test_motion_preset_widget_builds_all_presets_and_roundtrips(qt_application):
     m, cfg, ckpts = widget.build_motion_and_config(phantom, duration_s=1.0)
     assert m is None and cfg is None and ckpts == ()
 
-    # Mouse phantom auto-detected when preset is 'none'
+    # Mouse phantom auto-detected when preset is 'none':
+    # no extra controls shown (only green banner), and 0 snapshot frames by default.
     widget.set_phantom_context(mouse_phantom)
     assert widget.is_motion_active(mouse_phantom)
+    assert widget.execution_widget.isHidden()
+    assert not widget.context_banner.isHidden()
+    assert widget.mouse_override_profile.toolTip()
+    # 37 C mouse phantom syncs initial water diffusivity to 3.0 x10^-3 mm^2/s
+    assert np.isclose(widget.diffusivity_e3_mm2_s.value(), 3.0)
     m, cfg, ckpts = widget.build_motion_and_config(mouse_phantom, duration_s=1.0)
     assert m is None
     assert isinstance(cfg, MovingSpinConfig)
-    assert cfg.return_particle_snapshots is True
-    assert len(ckpts) == 8
+    assert cfg.return_particle_snapshots is False
+    assert ckpts == ()
 
     # Plug flow
     widget.set_preset_key("plug_flow")

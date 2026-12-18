@@ -167,6 +167,10 @@ FIELD_DOCS: Dict[str, Tuple[str, str]] = {
         "s",
         "maximum motion sub-step during long RF-free intervals in lagrangian mode",
     ),
+    "lagrangian_idle_motion_timestep_s": (
+        "s",
+        "optional coarser motion sub-step during RF- and gradient-free idle intervals",
+    ),
     "lagrangian_seed": (
         "",
         "deterministic Philox PRNG seed for Lagrangian particle seeding and extravasation",

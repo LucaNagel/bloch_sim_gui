@@ -1107,6 +1107,12 @@ class MousePhantomDesignerDialog(ExplicitAcceptDialog):
         self.lagrangian_profile = QComboBox()
         self.lagrangian_profile.addItem("Poiseuille (laminar parabolic)", "poiseuille")
         self.lagrangian_profile.addItem("Plug (uniform velocity)", "plug")
+        self.lagrangian_profile.setToolTip(
+            "Velocity distribution across the circular vessel cross-section.\n"
+            "• Poiseuille (laminar parabolic): center velocity is 2× mean velocity "
+            "and slows near the vessel wall (realistic flow dephasing and bolus dispersion).\n"
+            "• Plug (uniform velocity): all spins across the lumen move at the same speed."
+        )
         self.lagrangian_recirculation = QCheckBox("Venous return & recirculation")
         self.lagrangian_recirculation.setToolTip(
             "When enabled, venous return passes back through the right heart and "

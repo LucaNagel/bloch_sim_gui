@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define BLOCH_MOV_MAX_POOLS 6
+#define BLOCH_MOV_MAX_POOLS 8
 
 /* Motion capability flags (must match blochsimulator.motion) */
 #define BLOCH_MOT_VELOCITY  (1u << 0)
@@ -31,12 +31,14 @@ extern "C" {
 #define BLOCH_BC_REFLECT  3
 
 /* Particle compartments (must match blochsimulator.motion) */
-#define BLOCH_COMP_UNBORN    0
-#define BLOCH_COMP_VESSEL    1
-#define BLOCH_COMP_CAPILLARY 2
-#define BLOCH_COMP_TISSUE    3
-#define BLOCH_COMP_EXITED    4
-#define BLOCH_COMP_STATIC    5
+#define BLOCH_COMP_UNBORN      0
+#define BLOCH_COMP_VESSEL      1
+#define BLOCH_COMP_CAPILLARY   2
+#define BLOCH_COMP_TISSUE      3
+#define BLOCH_COMP_EXITED      4
+#define BLOCH_COMP_STATIC      5
+#define BLOCH_COMP_FLOW        6
+#define BLOCH_COMP_IVIM_PSEUDO 7
 
 /* Polyline segment for vascular graph (32 bytes, C/MSL identical) */
 typedef struct {
@@ -92,6 +94,8 @@ typedef struct {
     const double *vel_y;           /* 3D velocity y (m/s) */
     const double *vel_z;           /* 3D velocity z (m/s) */
     const double *diffusivity;     /* 3D diffusivity map (m^2/s) */
+    const double *diff_chol;       /* (6, nx*ny*nz) SoA lower Cholesky [L00,L10,L11,L20,L21,L22] */
+    const double *pseudo_diffusivity; /* 3D IVIM pseudodiffusivity D* map (m^2/s) */
     const double *r1_map;          /* 3D R1 map (1/s) for single-pool spatial sampling */
     const double *r2_map;          /* 3D R2 map (1/s) for single-pool spatial sampling */
     const double *conv_maps;       /* (npools-1, nx*ny*nz) precursor->product rates (1/s) */
@@ -105,6 +109,7 @@ typedef struct {
     uint32_t particle_id_offset; /* global spin index offset across chunks */
     int32_t boundary_mode;       /* BLOCH_BC_* */
     double max_motion_dt_s;
+    double idle_max_motion_dt_s; /* <= 0 disables coarser idle substepping */
 
     /* Constant / analytic velocity */
     double const_vel[3];
@@ -122,8 +127,14 @@ typedef struct {
     const double *pulse_times_s;
     const double *pulse_values;
 
-    /* Scalar isotropic diffusion (used when grid->diffusivity == NULL) */
+    /* Scalar isotropic / anisotropic DTI / barrier / IVIM diffusion */
     double scalar_diffusivity_m2_s;
+    int32_t diff_is_anisotropic;
+    double scalar_diff_chol[6];       /* [L00, L10, L11, L20, L21, L22] */
+    double barrier_transmission_prob; /* [0, 1] direct transmission probability */
+    double barrier_permeability_m_s;  /* physical permeability kappa (m/s), >0 overrides prob */
+    double scalar_pseudo_diffusivity_m2_s; /* scalar IVIM D* (m^2/s) */
+    int32_t blood_pool_idx;           /* target pool index for vascular birth/blood */
 
     /* Breathing deformation */
     double breath_rate_hz;

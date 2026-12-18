@@ -30,7 +30,7 @@ cdef extern from "bloch_bytecode.h":
 
 cdef extern from "bloch_moving.h":
     enum:
-        BLOCH_MOV_MAX_POOLS = 6
+        BLOCH_MOV_MAX_POOLS = 8
 
     ctypedef struct bloch_vessel_seg_t:
         float p0[3]
@@ -77,6 +77,8 @@ cdef extern from "bloch_moving.h":
         const double *vel_y
         const double *vel_z
         const double *diffusivity
+        const double *diff_chol
+        const double *pseudo_diffusivity
         const double *r1_map
         const double *r2_map
         const double *conv_maps
@@ -88,6 +90,7 @@ cdef extern from "bloch_moving.h":
         uint32_t particle_id_offset
         int32_t boundary_mode
         double max_motion_dt_s
+        double idle_max_motion_dt_s
         double const_vel[3]
         int32_t poiseuille_axis
         double poiseuille_center[2]
@@ -101,6 +104,12 @@ cdef extern from "bloch_moving.h":
         const double *pulse_times_s
         const double *pulse_values
         double scalar_diffusivity_m2_s
+        int32_t diff_is_anisotropic
+        double scalar_diff_chol[6]
+        double barrier_transmission_prob
+        double barrier_permeability_m_s
+        double scalar_pseudo_diffusivity_m2_s
+        int32_t blood_pool_idx
         double breath_rate_hz
         double breath_amp[3]
         double breath_phase_rad
@@ -132,9 +141,9 @@ cdef extern from "bloch_moving.h":
         int32_t ncoils
         int32_t use_grid_fields
         double conversion_start_s
-        double pool_r1[6]
-        double pool_r2[6]
-        double pool_offset_hz[6]
+        double pool_r1[8]
+        double pool_r2[8]
+        double pool_offset_hz[8]
         double equilibrium
         double *px
         double *py
@@ -315,14 +324,14 @@ cdef void _populate_moving_run(
     run.equilibrium = <double>payload.get("equilibrium", 1.0)
     run.num_threads = <int32_t>payload.get("num_threads", 1)
 
-    pool_r1 = payload.get("pool_r1", (0.0,) * 6)
-    pool_r2 = payload.get("pool_r2", (0.0,) * 6)
-    pool_off = payload.get("pool_offset_hz", (0.0,) * 6)
-    for i in range(min(6, len(pool_r1))):
+    pool_r1 = payload.get("pool_r1", (0.0,) * 8)
+    pool_r2 = payload.get("pool_r2", (0.0,) * 8)
+    pool_off = payload.get("pool_offset_hz", (0.0,) * 8)
+    for i in range(min(8, len(pool_r1))):
         run.pool_r1[i] = <double>pool_r1[i]
-    for i in range(min(6, len(pool_r2))):
+    for i in range(min(8, len(pool_r2))):
         run.pool_r2[i] = <double>pool_r2[i]
-    for i in range(min(6, len(pool_off))):
+    for i in range(min(8, len(pool_off))):
         run.pool_offset_hz[i] = <double>pool_off[i]
 
     run.px = _opt_f64_rw(refs, "px", px)
@@ -400,6 +409,8 @@ cdef void _populate_moving_run(
         grid.vel_y = _opt_f64(refs, "g_vel_y", gdict.get("vel_y"))
         grid.vel_z = _opt_f64(refs, "g_vel_z", gdict.get("vel_z"))
         grid.diffusivity = _opt_f64(refs, "g_diffusivity", gdict.get("diffusivity"))
+        grid.diff_chol = _opt_f64(refs, "g_diff_chol", gdict.get("diff_chol"))
+        grid.pseudo_diffusivity = _opt_f64(refs, "g_pseudo_diff", gdict.get("pseudo_diffusivity"))
         grid.r1_map = _opt_f64(refs, "g_r1_map", gdict.get("r1_map"))
         grid.r2_map = _opt_f64(refs, "g_r2_map", gdict.get("r2_map"))
         grid.conv_maps = _opt_f64(refs, "g_conv_maps", gdict.get("conv_maps"))
@@ -415,6 +426,7 @@ cdef void _populate_moving_run(
     motion.particle_id_offset = <uint32_t>mdict.get("particle_id_offset", 0)
     motion.boundary_mode = <int32_t>mdict.get("boundary_mode", 0)
     motion.max_motion_dt_s = <double>mdict.get("max_motion_dt_s", 1e-3)
+    motion.idle_max_motion_dt_s = <double>mdict.get("idle_max_motion_dt_s", 0.0)
 
     cvel = mdict.get("const_vel", (0.0, 0.0, 0.0))
     bmin = mdict.get("bounds_min", (0.0, 0.0, 0.0))
@@ -440,6 +452,14 @@ cdef void _populate_moving_run(
     motion.pulse_values = _opt_f64(refs, "m_pulse_values", mdict.get("pulse_values"))
 
     motion.scalar_diffusivity_m2_s = <double>mdict.get("scalar_diffusivity_m2_s", 0.0)
+    motion.diff_is_anisotropic = 1 if mdict.get("diff_is_anisotropic", False) else 0
+    schol = mdict.get("scalar_diff_chol", (0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+    for i in range(6):
+        motion.scalar_diff_chol[i] = <double>schol[i]
+    motion.barrier_transmission_prob = <double>mdict.get("barrier_transmission_prob", 0.0)
+    motion.barrier_permeability_m_s = <double>mdict.get("barrier_permeability_m_s", 0.0)
+    motion.scalar_pseudo_diffusivity_m2_s = <double>mdict.get("scalar_pseudo_diffusivity_m2_s", 0.0)
+    motion.blood_pool_idx = <int32_t>mdict.get("blood_pool_idx", 0)
     motion.breath_rate_hz = <double>mdict.get("breath_rate_hz", 0.0)
     motion.breath_phase_rad = <double>mdict.get("breath_phase_rad", 0.0)
     motion.breath_env_axis = <int32_t>mdict.get("breath_env_axis", 2)

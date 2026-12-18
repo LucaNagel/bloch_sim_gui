@@ -92,7 +92,7 @@ typedef struct {
     float equilibrium;
     float conversion_start_s;
     float t_end_seq;
-    float pad_f0;
+    float idle_max_motion_dt;
 
     float inv_affine[12];
     float voxel_size[3];
@@ -123,13 +123,19 @@ typedef struct {
     float pool_r1[BLOCH_MOV_MAX_POOLS];
     float pool_r2[BLOCH_MOV_MAX_POOLS];
     float pool_offset_hz[BLOCH_MOV_MAX_POOLS];
-    float pad_p0, pad_p1;
 
-    /* Vascular metadata */
+    /* Vascular & extended diffusion metadata */
     int32_t n_organs;
     int32_t recirculation;
     int32_t injection_edge_idx;
     int32_t has_restricted_mask;
+    int32_t diff_is_anisotropic;
+    int32_t blood_pool_idx;
+    float barrier_transmission_prob;
+    float barrier_permeability_m_s;
+    float scalar_pseudo_diffusivity;
+    float scalar_diff_chol[6];
+    float pad_diff0;
 
     /* Offsets into part_scalars slab (in floats, MOV_ABSENT if unused) */
     uint32_t off_p_r1;
@@ -157,6 +163,8 @@ typedef struct {
     uint32_t off_g_vy;
     uint32_t off_g_vz;
     uint32_t off_g_diff;
+    uint32_t off_g_diff_chol;
+    uint32_t off_g_pseudo_diff;
     uint32_t off_g_r1;
     uint32_t off_g_r2;
     uint32_t off_g_conv;
@@ -166,6 +174,8 @@ typedef struct {
     uint32_t has_ckpt_pos;
     uint32_t has_ckpt_comp;
     uint32_t has_final_phys;
+    uint32_t pad_end0;
+    uint32_t pad_end1;
 } MovingMetalParams;
 
 static NSString *const kMovingMetalSource = @R"MSL(
@@ -183,6 +193,7 @@ constant uint MOV_ABSENT = 0xFFFFFFFFu;
 constant float TWO_PI_HI = 6.283185482025146484375f;
 constant float TWO_PI_LO = -1.7484555314695172e-07f;
 constant float TWO_PI    = 6.283185307179586476925f;
+constant float PI_F      = 3.14159265358979323846f;
 
 constant uint MOT_VELOCITY  = 1u << 0;
 constant uint MOT_DIFFUSION = 1u << 1;
@@ -194,12 +205,14 @@ constant int BC_PERIODIC = 1;
 constant int BC_ABSORB   = 2;
 constant int BC_REFLECT  = 3;
 
-constant int COMP_UNBORN    = 0;
-constant int COMP_VESSEL    = 1;
-constant int COMP_CAPILLARY = 2;
-constant int COMP_TISSUE    = 3;
-constant int COMP_EXITED    = 4;
-constant int COMP_STATIC    = 5;
+constant int COMP_UNBORN      = 0;
+constant int COMP_VESSEL      = 1;
+constant int COMP_CAPILLARY   = 2;
+constant int COMP_TISSUE      = 3;
+constant int COMP_EXITED      = 4;
+constant int COMP_STATIC      = 5;
+constant int COMP_FLOW        = 6;
+constant int COMP_IVIM_PSEUDO = 7;
 
 struct VesselSeg {
     float p0[3];
@@ -276,7 +289,7 @@ struct MovingMetalParams {
     float equilibrium;
     float conversion_start_s;
     float t_end_seq;
-    float pad_f0;
+    float idle_max_motion_dt;
 
     float inv_affine[12];
     float voxel_size[3];
@@ -304,15 +317,21 @@ struct MovingMetalParams {
     float breath_amp[3];
     float pad_f5;
 
-    float pool_r1[6];
-    float pool_r2[6];
-    float pool_offset_hz[6];
-    float pad_p0, pad_p1;
+    float pool_r1[8];
+    float pool_r2[8];
+    float pool_offset_hz[8];
 
     int n_organs;
     int recirculation;
     int injection_edge_idx;
     int has_restricted_mask;
+    int diff_is_anisotropic;
+    int blood_pool_idx;
+    float barrier_transmission_prob;
+    float barrier_permeability_m_s;
+    float scalar_pseudo_diffusivity;
+    float scalar_diff_chol[6];
+    float pad_diff0;
 
     uint off_p_r1;
     uint off_p_r2;
@@ -338,6 +357,8 @@ struct MovingMetalParams {
     uint off_g_vy;
     uint off_g_vz;
     uint off_g_diff;
+    uint off_g_diff_chol;
+    uint off_g_pseudo_diff;
     uint off_g_r1;
     uint off_g_r2;
     uint off_g_conv;
@@ -346,6 +367,8 @@ struct MovingMetalParams {
     uint has_ckpt_pos;
     uint has_ckpt_comp;
     uint has_final_phys;
+    uint pad_end0;
+    uint pad_end1;
 };
 
 /* =========================================================================
@@ -758,11 +781,11 @@ inline void step_vascular(
     thread int &comp, thread int &edge_id, thread float &edge_s,
     thread float2 &px, thread float2 &py, thread float2 &pz
 ) {
-    if (comp == COMP_VESSEL) {
-        float rem_dt = dt;
-        int hops = 0;
-        while (rem_dt > 0.0f && comp == COMP_VESSEL && hops < 8) {
-            hops++;
+    float rem_dt = dt;
+    int hops = 0;
+    while (rem_dt > 0.0f && hops < 16) {
+        hops++;
+        if (comp == COMP_VESSEL) {
             VesselEdge e = v_edges[edge_id];
             float v = e.mean_vel_m_s;
             if (e.profile_exp > 0.5f) {
@@ -793,7 +816,6 @@ inline void step_vascular(
                     py = float2(nd.pos_m[1], 0.0f);
                     pz = float2(nd.pos_m[2], 0.0f);
                     sample_organ_position(P, org_meta, org_pos, org_cdf, nd.organ_id, rnd, px, py, pz);
-                    return;
                 } else {
                     int next_e = pick_outgoing_edge(v_nodes, v_out_edges, v_out_cdf, dst, u32_to_uniform(rnd.x));
                     if (next_e < 0) {
@@ -805,45 +827,64 @@ inline void step_vascular(
                     vascular_edge_pos(v_segs, v_edges, edge_id, 0.0f, r_norm, azim, px, py, pz);
                 }
             }
-        }
-    } else if (comp == COMP_CAPILLARY) {
-        VesselNode nd = v_nodes[edge_id];
-        uint4 rnd = philox4x32_10(gspin, op_idx, sub_idx, 200u, P.seed, 0x43415049u);
-        float p_extrav = (nd.extrav_rate_s_inv > 0.0f)
-            ? one_minus_exp_neg(nd.extrav_rate_s_inv * dt) : 0.0f;
-        if (u32_to_uniform(rnd.x) < p_extrav) {
-            comp = COMP_TISSUE;
-            return;
-        }
-        float p_exit = (nd.capillary_mtt_s > 0.0f)
-            ? one_minus_exp_neg(dt / nd.capillary_mtt_s) : 0.0f;
-        if (u32_to_uniform(rnd.y) < p_exit) {
-            int next_e = pick_outgoing_edge(v_nodes, v_out_edges, v_out_cdf, edge_id, u32_to_uniform(rnd.z));
-            if (next_e < 0) {
-                comp = COMP_EXITED;
-            } else {
-                comp = COMP_VESSEL;
-                edge_id = next_e;
-                edge_s = 0.0f;
-                vascular_edge_pos(v_segs, v_edges, edge_id, 0.0f, r_norm, azim, px, py, pz);
+        } else if (comp == COMP_CAPILLARY) {
+            VesselNode nd = v_nodes[edge_id];
+            float k_ex = (nd.extrav_rate_s_inv > 0.0f) ? nd.extrav_rate_s_inv : 0.0f;
+            float k_exit = (nd.capillary_mtt_s > 0.0f) ? (1.0f / nd.capillary_mtt_s) : 0.0f;
+            float k_tot = k_ex + k_exit;
+            if (k_tot <= 0.0f) {
+                rem_dt = 0.0f;
+                break;
             }
-        }
-    } else if (comp == COMP_TISSUE) {
-        VesselNode nd = v_nodes[edge_id];
-        if (nd.washout_rate_s_inv > 0.0f) {
-            uint4 rnd = philox4x32_10(gspin, op_idx, sub_idx, 300u, P.seed, 0x54495353u);
-            float p_wash = one_minus_exp_neg(nd.washout_rate_s_inv * dt);
-            if (u32_to_uniform(rnd.x) < p_wash) {
-                int next_e = pick_outgoing_edge(v_nodes, v_out_edges, v_out_cdf, edge_id, u32_to_uniform(rnd.y));
-                if (next_e < 0) {
-                    comp = COMP_EXITED;
+            uint4 rnd = philox4x32_10(gspin, op_idx, sub_idx, 200u + uint(hops), P.seed, 0x43415049u);
+            float u0 = u32_to_uniform(rnd.x);
+            float p_event = one_minus_exp_neg(k_tot * rem_dt);
+            if (u0 < p_event) {
+                float t_hold = -log(max(1.0f - u0, 1e-30f)) / k_tot;
+                rem_dt = max(rem_dt - t_hold, 0.0f);
+                if (u32_to_uniform(rnd.y) < (k_ex / k_tot)) {
+                    comp = COMP_TISSUE;
                 } else {
+                    int next_e = pick_outgoing_edge(v_nodes, v_out_edges, v_out_cdf, edge_id, u32_to_uniform(rnd.z));
+                    if (next_e < 0) {
+                        comp = COMP_EXITED;
+                        return;
+                    }
                     comp = COMP_VESSEL;
                     edge_id = next_e;
                     edge_s = 0.0f;
                     vascular_edge_pos(v_segs, v_edges, edge_id, 0.0f, r_norm, azim, px, py, pz);
                 }
+            } else {
+                rem_dt = 0.0f;
             }
+        } else if (comp == COMP_TISSUE) {
+            VesselNode nd = v_nodes[edge_id];
+            float k_wash = (nd.washout_rate_s_inv > 0.0f) ? nd.washout_rate_s_inv : 0.0f;
+            if (k_wash <= 0.0f) {
+                rem_dt = 0.0f;
+                break;
+            }
+            uint4 rnd = philox4x32_10(gspin, op_idx, sub_idx, 300u + uint(hops), P.seed, 0x54495353u);
+            float u0 = u32_to_uniform(rnd.x);
+            float p_wash = one_minus_exp_neg(k_wash * rem_dt);
+            if (u0 < p_wash) {
+                float t_hold = -log(max(1.0f - u0, 1e-30f)) / k_wash;
+                rem_dt = max(rem_dt - t_hold, 0.0f);
+                int next_e = pick_outgoing_edge(v_nodes, v_out_edges, v_out_cdf, edge_id, u32_to_uniform(rnd.y));
+                if (next_e < 0) {
+                    comp = COMP_EXITED;
+                    return;
+                }
+                comp = COMP_VESSEL;
+                edge_id = next_e;
+                edge_s = 0.0f;
+                vascular_edge_pos(v_segs, v_edges, edge_id, 0.0f, r_norm, azim, px, py, pz);
+            } else {
+                rem_dt = 0.0f;
+            }
+        } else {
+            break;
         }
     }
 }
@@ -945,7 +986,8 @@ inline void apply_free_bloch_step(
     }
 
     bool conv_allowed = (t_mid >= P.conversion_start_s) &&
-                        (comp == COMP_TISSUE || comp == COMP_STATIC);
+                        (comp == COMP_TISSUE || comp == COMP_STATIC ||
+                         comp == COMP_FLOW || comp == COMP_IVIM_PSEUDO);
     float keff[FC_NPOOLS];
     float ksum = 0.0f;
     for (uint j = 0; j + 1u < FC_NPOOLS; j++) {
@@ -1029,11 +1071,13 @@ inline void advance_motion_and_free(
             mx[p] = 0.0f; my[p] = 0.0f; mz[p] = float2(0.0f);
             mc[p] = float2(0.0f);
         }
+        uint bp = (P.blood_pool_idx >= 0 && uint(P.blood_pool_idx) < FC_NPOOLS)
+            ? uint(P.blood_pool_idx) : 0u;
 #if FC_TRACK_CONC
-        mc[0] = float2(weight, 0.0f);
-        mz[0] = two_prod(weight, init_pol);
+        mc[bp] = float2(weight, 0.0f);
+        mz[bp] = two_prod(weight, init_pol);
 #else
-        mz[0] = float2(init_pol, 0.0f);
+        mz[bp] = float2(init_pol, 0.0f);
 #endif
         vascular_edge_pos(v_segs, v_edges, edge_id, edge_s, r_norm, azim, px, py, pz);
         t0_ds = float2(active_t0, 0.0f);
@@ -1064,7 +1108,7 @@ inline void advance_motion_and_free(
         }
     }
 
-    if ((P.motion_flags & MOT_VELOCITY) != 0u && comp != COMP_VESSEL) {
+    if ((P.motion_flags & MOT_VELOCITY) != 0u && comp == COMP_FLOW) {
         float vx0, vy0, vz0;
         eval_velocity(P, grid_f32, pulse_knots, x1.x, y1.x, z1.x, t0_ds.x, vx0, vy0, vz0);
         float xm = fma(0.5f * dt, vx0, x1.x);
@@ -1078,16 +1122,56 @@ inline void advance_motion_and_free(
     }
 
     if ((P.motion_flags & MOT_DIFFUSION) != 0u && comp != COMP_VESSEL) {
-        float D = P.scalar_diffusivity;
+        bool is_ivim = (comp == COMP_IVIM_PSEUDO);
+        bool use_tensor = (!is_ivim && P.diff_is_anisotropic != 0);
         bool inside_d = true;
         uint vox0 = 0u;
-        if (P.off_g_diff != MOV_ABSENT || P.has_restricted_mask != 0) {
+        if (P.off_g_diff != MOV_ABSENT || P.off_g_diff_chol != MOV_ABSENT ||
+            P.off_g_pseudo_diff != MOV_ABSENT || P.has_restricted_mask != 0) {
             vox0 = grid_nearest_idx(P, x1.x, y1.x, z1.x, inside_d);
-            if (P.off_g_diff != MOV_ABSENT) {
-                D = inside_d ? grid_f32[P.off_g_diff + vox0] : 0.0f;
-            }
         }
-        if (D > 0.0f) {
+
+        float D_eff = 0.0f;
+        float L00 = 0.0f, L10 = 0.0f, L11 = 0.0f, L20 = 0.0f, L21 = 0.0f, L22 = 0.0f;
+        bool has_diff = false;
+        if (is_ivim) {
+            D_eff = P.scalar_pseudo_diffusivity;
+            if (P.off_g_pseudo_diff != MOV_ABSENT) {
+                D_eff = inside_d ? grid_f32[P.off_g_pseudo_diff + vox0] : 0.0f;
+            }
+            has_diff = (D_eff > 0.0f);
+        } else if (use_tensor) {
+            if (P.off_g_diff_chol != MOV_ABSENT) {
+                if (inside_d) {
+                    uint nv = P.nvox;
+                    uint base_c = P.off_g_diff_chol;
+                    L00 = grid_f32[base_c + 0u * nv + vox0];
+                    L10 = grid_f32[base_c + 1u * nv + vox0];
+                    L11 = grid_f32[base_c + 2u * nv + vox0];
+                    L20 = grid_f32[base_c + 3u * nv + vox0];
+                    L21 = grid_f32[base_c + 4u * nv + vox0];
+                    L22 = grid_f32[base_c + 5u * nv + vox0];
+                }
+            } else {
+                L00 = P.scalar_diff_chol[0];
+                L10 = P.scalar_diff_chol[1];
+                L11 = P.scalar_diff_chol[2];
+                L20 = P.scalar_diff_chol[3];
+                L21 = P.scalar_diff_chol[4];
+                L22 = P.scalar_diff_chol[5];
+            }
+            D_eff = (L00 * L00 + L10 * L10 + L11 * L11 +
+                     L20 * L20 + L21 * L21 + L22 * L22) * (1.0f / 3.0f);
+            has_diff = (D_eff > 0.0f);
+        } else {
+            D_eff = P.scalar_diffusivity;
+            if (P.off_g_diff != MOV_ABSENT) {
+                D_eff = inside_d ? grid_f32[P.off_g_diff + vox0] : 0.0f;
+            }
+            has_diff = (D_eff > 0.0f);
+        }
+
+        if (has_diff) {
             uint4 r0 = philox4x32_10(gspin, op_idx, sub_idx, 0u, P.seed, 0x44494646u);
             uint4 r1 = philox4x32_10(gspin, op_idx, sub_idx, 1u, P.seed, 0x44494646u);
             float xi1x, xi1y, xi1z, xi2x, xi2y, xi2z;
@@ -1095,25 +1179,55 @@ inline void advance_motion_and_free(
             box_muller(r0.z, r0.w, xi1z, xi2x);
             box_muller(r1.x, r1.y, xi2y, xi2z);
 
-            float sig_pos = sqrt(2.0f * D * dt);
-            float sig_int = sqrt(D * dt * (1.0f / 6.0f));
-            float2 cx = ds_add_f(x1, sig_pos * xi1x);
-            float2 cy = ds_add_f(y1, sig_pos * xi1y);
-            float2 cz = ds_add_f(z1, sig_pos * xi1z);
+            float ddx, ddy, ddz, wex, wey, wez;
+            if (use_tensor) {
+                float s_pos = sqrt(2.0f * dt);
+                float s_int = sqrt(dt * (1.0f / 6.0f));
+                ddx = s_pos * (L00 * xi1x);
+                ddy = s_pos * fma(L10, xi1x, L11 * xi1y);
+                ddz = s_pos * fma(L20, xi1x, fma(L21, xi1y, L22 * xi1z));
+                wex = s_int * (L00 * xi2x);
+                wey = s_int * fma(L10, xi2x, L11 * xi2y);
+                wez = s_int * fma(L20, xi2x, fma(L21, xi2y, L22 * xi2z));
+            } else {
+                float sig_pos = sqrt(2.0f * D_eff * dt);
+                float sig_int = sqrt(D_eff * dt * (1.0f / 6.0f));
+                ddx = sig_pos * xi1x;
+                ddy = sig_pos * xi1y;
+                ddz = sig_pos * xi1z;
+                wex = sig_int * xi2x;
+                wey = sig_int * xi2y;
+                wez = sig_int * xi2z;
+            }
+
+            float2 cx = ds_add_f(x1, ddx);
+            float2 cy = ds_add_f(y1, ddy);
+            float2 cz = ds_add_f(z1, ddz);
 
             bool accept = true;
-            if (P.has_restricted_mask != 0 && inside_d) {
+            if (!is_ivim && P.has_restricted_mask != 0 && inside_d) {
                 bool inside_c = true;
                 uint vox_c = grid_nearest_idx(P, cx.x, cy.x, cz.x, inside_c);
-                if (!inside_c || restricted_mask[vox_c] != restricted_mask[vox0]) {
+                if (!inside_c) {
                     accept = false;
+                } else if (restricted_mask[vox_c] != restricted_mask[vox0]) {
+                    float p_trans = P.barrier_transmission_prob;
+                    if (P.barrier_permeability_m_s > 0.0f && D_eff > 0.0f) {
+                        float alpha = P.barrier_permeability_m_s * sqrt(PI_F * dt / D_eff);
+                        p_trans = min(alpha, 1.0f);
+                    }
+                    if (p_trans <= 0.0f) {
+                        accept = false;
+                    } else if (p_trans < 1.0f) {
+                        accept = (u32_to_uniform(r1.z) < p_trans);
+                    }
                 }
             }
             if (accept) {
                 x1 = cx; y1 = cy; z1 = cz;
-                w_ex = sig_int * xi2x;
-                w_ey = sig_int * xi2y;
-                w_ez = sig_int * xi2z;
+                w_ex = wex;
+                w_ey = wey;
+                w_ez = wez;
             }
         }
     }
@@ -1136,7 +1250,7 @@ inline void advance_motion_and_free(
         mx, my, mz, mc
     );
 
-    if ((P.motion_flags & MOT_VASCULAR) == 0u && P.boundary_mode != BC_OPEN) {
+    if ((P.motion_flags & MOT_VASCULAR) == 0u && comp == COMP_FLOW && P.boundary_mode != BC_OPEN) {
         bool exited = false;
         bool wrapped = false;
         apply_boundary_axis_ds(x1, P.bounds_min[0], P.bounds_max[0], P.boundary_mode, exited, wrapped);
@@ -1266,9 +1380,13 @@ kernel void bloch_moving_metal_kernel(
             MovingMetalOp op = ops[k];
             if (op.kind == 0) { // OP_FREE
                 if (active && op.dt.x > 0.0f) {
+                    float step_cap = (op.gx.x == 0.0f && op.gx.y == 0.0f &&
+                                      op.gy.x == 0.0f && op.gy.y == 0.0f &&
+                                      op.gz.x == 0.0f && op.gz.y == 0.0f)
+                        ? P.idle_max_motion_dt : P.max_motion_dt;
                     uint n_sub = 1u;
-                    if (P.motion_flags != 0u && op.dt.x > P.max_motion_dt) {
-                        n_sub = max(1u, uint(ceil(op.dt.x / P.max_motion_dt)));
+                    if (P.motion_flags != 0u && op.dt.x > step_cap * (1.0f + 1e-5f)) {
+                        n_sub = max(1u, uint(ceil(op.dt.x / step_cap - 1e-5f)));
                     }
                     if (n_sub == 1u) {
                         advance_motion_and_free(
@@ -1643,7 +1761,10 @@ int bloch_moving_run_metal(const bloch_moving_run_t *run, char *err_buf, size_t 
         P.nz = g != NULL ? (uint32_t)g->nz : 1u;
         P.nvox = P.nx * P.ny * P.nz;
 
-        P.max_motion_dt = (float)(m->max_motion_dt_s > 0.0 ? m->max_motion_dt_s : 1e-3);
+        double max_dt_d = (m->max_motion_dt_s > 0.0) ? m->max_motion_dt_s : 1e-3;
+        double idle_dt_d = (m->idle_max_motion_dt_s > max_dt_d) ? m->idle_max_motion_dt_s : max_dt_d;
+        P.max_motion_dt = (float)max_dt_d;
+        P.idle_max_motion_dt = (float)idle_dt_d;
         P.scalar_diffusivity = (float)m->scalar_diffusivity_m2_s;
         P.equilibrium = (float)run->equilibrium;
         P.conversion_start_s = (float)run->conversion_start_s;
@@ -1687,6 +1808,15 @@ int bloch_moving_run_metal(const bloch_moving_run_t *run, char *err_buf, size_t 
         P.recirculation = m->recirculation;
         P.injection_edge_idx = m->injection_edge_idx;
         P.has_restricted_mask = (g != NULL && g->restricted_mask != NULL) ? 1 : 0;
+        P.diff_is_anisotropic = m->diff_is_anisotropic ? 1 : 0;
+        P.blood_pool_idx = m->blood_pool_idx;
+        P.barrier_transmission_prob = (float)m->barrier_transmission_prob;
+        P.barrier_permeability_m_s = (float)m->barrier_permeability_m_s;
+        P.scalar_pseudo_diffusivity = (float)m->scalar_pseudo_diffusivity_m2_s;
+        for (int i = 0; i < 6; i++) {
+            P.scalar_diff_chol[i] = (float)m->scalar_diff_chol[i];
+        }
+        P.pad_diff0 = 0.0f;
 
         /* Compute offsets & pack per-particle scalars slab */
         uint32_t p_off = 0u;
@@ -1722,6 +1852,8 @@ int bloch_moving_run_metal(const bloch_moving_run_t *run, char *err_buf, size_t 
         ALLOC_GRID(g != NULL && g->vel_x != NULL && g->vel_y != NULL && g->vel_z != NULL, off_g_vy, nvox);
         ALLOC_GRID(g != NULL && g->vel_x != NULL && g->vel_y != NULL && g->vel_z != NULL, off_g_vz, nvox);
         ALLOC_GRID(g != NULL && g->diffusivity != NULL, off_g_diff, nvox);
+        ALLOC_GRID(g != NULL && g->diff_chol != NULL, off_g_diff_chol, 6u * nvox);
+        ALLOC_GRID(g != NULL && g->pseudo_diffusivity != NULL, off_g_pseudo_diff, nvox);
         ALLOC_GRID(g != NULL && g->r1_map != NULL, off_g_r1, nvox);
         ALLOC_GRID(g != NULL && g->r2_map != NULL, off_g_r2, nvox);
         ALLOC_GRID(g != NULL && g->conv_maps != NULL && npools > 1, off_g_conv, (size_t)(npools - 1) * nvox);
@@ -1861,6 +1993,8 @@ int bloch_moving_run_metal(const bloch_moving_run_t *run, char *err_buf, size_t 
             PACK_GF(off_g_vy, g->vel_y, nvox);
             PACK_GF(off_g_vz, g->vel_z, nvox);
             PACK_GF(off_g_diff, g->diffusivity, nvox);
+            PACK_GF(off_g_diff_chol, g->diff_chol, 6u * nvox);
+            PACK_GF(off_g_pseudo_diff, g->pseudo_diffusivity, nvox);
             PACK_GF(off_g_r1, g->r1_map, nvox);
             PACK_GF(off_g_r2, g->r2_map, nvox);
             PACK_GF(off_g_conv, g->conv_maps, (size_t)(npools - 1) * nvox);

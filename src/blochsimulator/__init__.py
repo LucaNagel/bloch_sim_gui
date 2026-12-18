@@ -63,6 +63,7 @@ from .motion import (  # noqa: F401
     BreathingMotion,
     CompositeMotion,
     DiffusionMotion,
+    HybridTissueBloodSpec,
     MovingSpinConfig,
     ParticleSnapshot,
     VascularPerfusionMotion,
