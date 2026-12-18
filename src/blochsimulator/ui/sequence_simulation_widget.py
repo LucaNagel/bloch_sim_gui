@@ -129,6 +129,8 @@ from ..sequence import (
     make_pulseq_me_bssfp,
     make_pulseq_press,
     make_pulseq_rare,
+    make_pulseq_diffusion_epi,
+    make_pulseq_fair_asl,
     RARE_REFOCUSING_PULSE_TYPES,
     make_pulseq_slice_fid,
     make_pulseq_radial_me_bssfp,
@@ -232,6 +234,11 @@ from .plot_export import install_plot_context_export, make_export_button
 from .plot_interaction import AXIS_ZOOM_TOOLTIP
 from .probe_viewers import SequenceProbeSpatialViewer, SequenceProbeSpectrumViewer
 from .project_export_dialog import ProjectExportNamingWidget
+from .diffusion_perfusion_analysis import (
+    DiffusionPerfusionAnalysisView,
+    analysis_kind,
+    analyze_diffusion_perfusion,
+)
 from .reconstruction_explorer import SequenceReconstructionExplorer
 from .sequence_geometry_viewer import (
     OFFSET_ROLES,
@@ -1463,9 +1470,11 @@ class SequenceSimulationThread(QThread):
         receiver_noise=None,
         motion=None,
         motion_config=None,
+        sequence_kernel=None,
     ):
         super().__init__()
         self.simulator = simulator
+        self.sequence_kernel = sequence_kernel
         self.program = program
         self.phantom = phantom
         self.checkpoints_s = checkpoints_s
@@ -1675,6 +1684,10 @@ class SequenceSimulationThread(QThread):
                 kwargs["motion"] = self.motion
             if self.motion_config is not None:
                 kwargs["motion_config"] = self.motion_config
+            if self.sequence_kernel is not None and simulate is (
+                self.simulator.simulate_sequence
+            ):
+                kwargs["sequence_kernel"] = self.sequence_kernel
             main_started = time.perf_counter()
             result = simulate(self.program, self.phantom, **kwargs)
             main_runtime_s = time.perf_counter() - main_started
@@ -1948,6 +1961,8 @@ class SequenceSimulationWidget(QWidget):
     INVERSION_RECOVERY_SOURCE = 12
     SLICE_FID_SOURCE = 13
     RARE_SOURCE = 14
+    DIFFUSION_EPI_SOURCE = 15
+    FAIR_ASL_SOURCE = 16
     # Subvoxel spins along the slice normal that resolve the RARE crushers.
     RARE_SLICE_SUBVOXEL_SPINS = 16
     GENERATED_SOURCES = frozenset(
@@ -1958,6 +1973,8 @@ class SequenceSimulationWidget(QWidget):
             INVERSION_RECOVERY_SOURCE,
             SLICE_FID_SOURCE,
             RARE_SOURCE,
+            DIFFUSION_EPI_SOURCE,
+            FAIR_ASL_SOURCE,
         )
     )
     CONFIGURABLE_SOURCES = GENERATED_SOURCES | {INTERNAL_SOURCE}
@@ -1975,6 +1992,8 @@ class SequenceSimulationWidget(QWidget):
         PRESS_SOURCE: "press",
         INVERSION_RECOVERY_SOURCE: "ir",
         RARE_SOURCE: "rare",
+        DIFFUSION_EPI_SOURCE: "dwi",
+        FAIR_ASL_SOURCE: "asl",
     }
     # Tooltip endings of the read/phase offset fields, by where the shift is
     # applied.
@@ -2113,6 +2132,16 @@ class SequenceSimulationWidget(QWidget):
         self.rare_timing_settle_timer.setSingleShot(True)
         self.rare_timing_settle_timer.setInterval(600)
         self.rare_timing_settle_timer.timeout.connect(self._settle_rare_timing)
+        self._resolving_dwi_timing = False
+        self.dwi_timing_settle_timer = QTimer(self)
+        self.dwi_timing_settle_timer.setSingleShot(True)
+        self.dwi_timing_settle_timer.setInterval(600)
+        self.dwi_timing_settle_timer.timeout.connect(self._settle_dwi_timing)
+        self._resolving_asl_timing = False
+        self.asl_timing_settle_timer = QTimer(self)
+        self.asl_timing_settle_timer.setSingleShot(True)
+        self.asl_timing_settle_timer.setInterval(600)
+        self.asl_timing_settle_timer.timeout.connect(self._settle_asl_timing)
         self._resolving_epi_timing = False
         self._epi_timing_notes: list[str] = []
         self._last_timing_status = None
@@ -2253,6 +2282,9 @@ class SequenceSimulationWidget(QWidget):
         self._last_valid_flash_bandwidth_khz = self.flash_sampling_bandwidth_khz.value()
         self._last_valid_ir_bandwidth_khz = self.ir_sampling_bandwidth_khz.value()
         self._last_valid_rare_bandwidth_khz = self.rare_sampling_bandwidth_khz.value()
+        self._last_valid_dwi_bandwidth_khz = self.dwi_sampling_bandwidth_khz.value()
+        self._run_motion_phantom = None
+        self._last_valid_asl_bandwidth_khz = self.asl_sampling_bandwidth_khz.value()
         self._connect_rf_designer(parent)
         self._load_default_sequence()
         # Typing 0 into a field picks the smallest value the sequence allows.
@@ -2927,6 +2959,8 @@ class SequenceSimulationWidget(QWidget):
             "press": self.press_slice_size_mm,
             "ir": self.ir_slice_thickness_mm,
             "rare": self.rare_slice_thickness_mm,
+            "dwi": self.dwi_slice_thickness_mm,
+            "asl": self.asl_slice_thickness_mm,
             "slice_fid": self.slice_fid_thickness_mm,
         }
         return float(controls[prefix].value()) / 1000.0
@@ -3244,6 +3278,8 @@ class SequenceSimulationWidget(QWidget):
                 "Inversion Recovery (2D)",
                 "Slice-selective FID (spectroscopy)",
                 "RARE / TSE (2D)",
+                "Diffusion SE-EPI (2D, ADC/DTI)",
+                "FAIR ASL (2D EPI)",
             ]
         )
         self.sequence_source.setItemData(
@@ -3408,6 +3444,10 @@ class SequenceSimulationWidget(QWidget):
                         self.ME_BSSFP_SOURCE,
                         self.RADIAL_ME_BSSFP_SOURCE,
                     ],
+                ),
+                (
+                    "Diffusion / perfusion",
+                    [self.DIFFUSION_EPI_SOURCE, self.FAIR_ASL_SOURCE],
                 ),
                 ("RF pulse", [self.SLICE_SELECTION_SOURCE]),
                 (
@@ -4766,6 +4806,250 @@ class SequenceSimulationWidget(QWidget):
         rare_form.addRow("ADC dwell", self.rare_dwell_info)
         self.rare_group.setVisible(False)
         controls_layout.addWidget(self.rare_group)
+
+        self.dwi_group = QGroupBox("Diffusion-weighted spin-echo EPI (2D)")
+        dwi_form = _left_aligned_form(self.dwi_group)
+        dwi_hint = QLabel(
+            "Stejskal–Tanner spin-echo EPI: two diffusion gradients around a "
+            "slice-selective 180° pulse, single-shot EPI readout. One image "
+            "(repetition) is acquired per b-value and direction, b = 0 first. "
+            "Diffusion needs moving spins: choose the DTI phantom under "
+            "Spin motion. After the run the Diffusion / ASL tab shows the ADC, "
+            "mean diffusivity and FA maps."
+        )
+        dwi_hint.setWordWrap(True)
+        self.dwi_read_matrix = QSpinBox()
+        self.dwi_read_matrix.setRange(2, 512)
+        self.dwi_read_matrix.setValue(32)
+        self.dwi_phase_matrix = QSpinBox()
+        self.dwi_phase_matrix.setRange(2, 512)
+        self.dwi_phase_matrix.setValue(32)
+        self.dwi_read_fov_mm = self._parameter_spin(0.1, 10000.0, 150.0, " mm")
+        self.dwi_phase_fov_mm = self._parameter_spin(0.1, 10000.0, 150.0, " mm")
+        self.dwi_read_offset_mm, self.dwi_phase_offset_mm = self._in_plane_offset_spins(
+            "dwi", self.OFFSET_IN_SEQUENCE
+        )
+        self.dwi_sampling_bandwidth_khz = self._sampling_bandwidth_spin(50.0)
+        self.dwi_b_values = QLineEdit("0, 1000")
+        self.dwi_b_values.setObjectName("dwi_b_values")
+        self.dwi_b_values.setToolTip(
+            "b-values in s/mm², separated by commas. b = 0 is acquired once; "
+            "every other b-value along every direction. The ADC fit needs at "
+            "least two distinct b-values, the tensor fit b = 0 plus six "
+            "directions"
+        )
+        self.dwi_directions = QComboBox()
+        self.dwi_directions.setObjectName("dwi_directions")
+        for label, key in (
+            ("6 directions (DTI: MD, FA)", "6dir"),
+            ("x, y, z (trace ADC)", "xyz"),
+            ("x only", "x"),
+            ("y only", "y"),
+            ("z only", "z"),
+        ):
+            self.dwi_directions.addItem(label, key)
+        self.dwi_directions.setToolTip(
+            "Diffusion-gradient directions in scanner coordinates. Six "
+            "non-collinear directions allow a full tensor fit"
+        )
+        self.dwi_diffusion_duration_ms = self._parameter_spin(0.0, 1000.0, 0.0, " ms")
+        self.dwi_diffusion_duration_ms.setSpecialValueText("Shortest")
+        self.dwi_diffusion_duration_ms.setToolTip(
+            "Duration δ of each diffusion lobe (flat top plus ramps). "
+            "Shortest reaches the largest b-value at 95 % of the gradient "
+            "limit; Δ follows from the refocusing pulse"
+        )
+        self.dwi_b_info = QLabel()
+        self.dwi_b_info.setWordWrap(True)
+        self.dwi_crusher_cycles_per_slice = self._parameter_spin(
+            0.0, 1000.0, 4.0, " cycles/slice"
+        )
+        self.dwi_crusher_cycles_per_slice.setToolTip(
+            "Crusher area on each side of the refocusing pulse"
+        )
+        (
+            self.dwi_slice_orientation,
+            self.dwi_read_gradient_axis,
+            self.dwi_phase_gradient_axis,
+            self.dwi_slice_gradient_axis,
+        ) = self._two_dimensional_orientation_controls("dwi")
+        self.dwi_slice_count = QSpinBox()
+        self.dwi_slice_count.setRange(1, 128)
+        self.dwi_slice_count.setValue(1)
+        self.dwi_slice_thickness_mm = self._parameter_spin(0.05, 100.0, 5.0, " mm")
+        self.dwi_slice_gap_mm = self._parameter_spin(0.0, 100.0, 0.0, " mm")
+        self.dwi_slice_offset_mm = self._parameter_spin(-10000.0, 10000.0, 0.0, " mm")
+        self.dwi_echo_time_ms = self._parameter_spin(0.01, 100_000.0, 80.0, " ms")
+        self.dwi_echo_time_ms.setToolTip(
+            "Spin-echo time; values below the shortest TE are raised. Type 0 "
+            "for the shortest"
+        )
+        self.dwi_repetition_time_ms = self._parameter_spin(
+            0.1, 100_000_000.0, 2000.0, " ms"
+        )
+        self.dwi_repetition_time_ms.setToolTip(
+            "Time between excitations of the same slice. Type 0 for the shortest"
+        )
+        self.dwi_dummy_scans = QSpinBox()
+        self.dwi_dummy_scans.setRange(0, 1000)
+        self.dwi_dummy_scans.setValue(1)
+        self.dwi_dummy_scans.setToolTip(
+            "Repetitions without ADC before the first image, so every image "
+            "starts from the same longitudinal steady state"
+        )
+        self.dwi_spoiler_cycles_per_slice = self._parameter_spin(
+            0.0, 1000.0, 4.0, " cycles/slice"
+        )
+        self.dwi_spoiler_duration_ms = self._parameter_spin(0.001, 1000.0, 2.0, " ms")
+        self.dwi_timing_info = QLabel()
+        self.dwi_timing_info.setWordWrap(True)
+        dwi_form.addRow(dwi_hint)
+        _add_form_section(dwi_form, "Spatial encoding")
+        dwi_form.addRow("Read matrix", self.dwi_read_matrix)
+        dwi_form.addRow("Phase matrix", self.dwi_phase_matrix)
+        dwi_form.addRow("Read FOV", self.dwi_read_fov_mm)
+        dwi_form.addRow("Phase FOV", self.dwi_phase_fov_mm)
+        dwi_form.addRow("Read offset", self.dwi_read_offset_mm)
+        dwi_form.addRow("Phase offset", self.dwi_phase_offset_mm)
+        dwi_form.addRow("Sampling bandwidth", self.dwi_sampling_bandwidth_khz)
+        _add_form_section(dwi_form, "Diffusion weighting")
+        dwi_form.addRow("b-values (s/mm²)", self.dwi_b_values)
+        dwi_form.addRow("Directions", self.dwi_directions)
+        dwi_form.addRow("Lobe duration δ", self.dwi_diffusion_duration_ms)
+        dwi_form.addRow("Diffusion timing", self.dwi_b_info)
+        dwi_form.addRow("Crusher area", self.dwi_crusher_cycles_per_slice)
+        _add_form_section(dwi_form, "Slice selection")
+        dwi_form.addRow("Plane preset", self.dwi_slice_orientation)
+        dwi_form.addRow("Read gradient direction", self.dwi_read_gradient_axis)
+        dwi_form.addRow("Phase gradient direction", self.dwi_phase_gradient_axis)
+        dwi_form.addRow("Slice gradient direction", self.dwi_slice_gradient_axis)
+        dwi_form.addRow("Slices", self.dwi_slice_count)
+        dwi_form.addRow("Slice thickness", self.dwi_slice_thickness_mm)
+        dwi_form.addRow("Slice gap", self.dwi_slice_gap_mm)
+        dwi_form.addRow("Slice package offset", self.dwi_slice_offset_mm)
+        _add_form_section(dwi_form, "Timing")
+        dwi_form.addRow("Echo time (TE)", self.dwi_echo_time_ms)
+        dwi_form.addRow("Repetition time (TR)", self.dwi_repetition_time_ms)
+        dwi_form.addRow("Dummy scans", self.dwi_dummy_scans)
+        dwi_form.addRow("Shortest timing", self.dwi_timing_info)
+        _add_form_section(dwi_form, "Spoiling")
+        dwi_form.addRow("Through-slice spoiler", self.dwi_spoiler_cycles_per_slice)
+        dwi_form.addRow("Spoiler duration", self.dwi_spoiler_duration_ms)
+        self.dwi_group.setVisible(False)
+        controls_layout.addWidget(self.dwi_group)
+
+        self.asl_group = QGroupBox("FAIR arterial spin labelling (2D EPI)")
+        asl_form = _left_aligned_form(self.asl_group)
+        asl_hint = QLabel(
+            "Pulsed ASL with flow-sensitive alternating inversion recovery "
+            "(FAIR): a hyperbolic-secant inversion is either slab-selective "
+            "around the imaging slice (control) or non-selective (label). "
+            "After TI a gradient-echo EPI images the slice; control − label "
+            "leaves the inflowing labelled blood. Images: control/label "
+            "pairs, then M0. Choose the perfusion phantom under Spin motion; "
+            "the Diffusion / ASL tab shows ΔM/M0 and the perfusion map."
+        )
+        asl_hint.setWordWrap(True)
+        self.asl_read_matrix = QSpinBox()
+        self.asl_read_matrix.setRange(2, 512)
+        self.asl_read_matrix.setValue(32)
+        self.asl_phase_matrix = QSpinBox()
+        self.asl_phase_matrix.setRange(2, 512)
+        self.asl_phase_matrix.setValue(32)
+        self.asl_read_fov_mm = self._parameter_spin(0.1, 10000.0, 80.0, " mm")
+        self.asl_phase_fov_mm = self._parameter_spin(0.1, 10000.0, 80.0, " mm")
+        self.asl_read_offset_mm, self.asl_phase_offset_mm = self._in_plane_offset_spins(
+            "asl", self.OFFSET_IN_SEQUENCE
+        )
+        self.asl_sampling_bandwidth_khz = self._sampling_bandwidth_spin(50.0)
+        self.asl_inversion_time_ms = self._parameter_spin(0.1, 100_000.0, 1200.0, " ms")
+        self.asl_inversion_time_ms.setToolTip(
+            "From the centre of the inversion pulse to the excitation of the "
+            "first slice. Later slices see a longer TI"
+        )
+        self.asl_label_control_pairs = QSpinBox()
+        self.asl_label_control_pairs.setRange(1, 1000)
+        self.asl_label_control_pairs.setValue(2)
+        self.asl_m0_scans = QSpinBox()
+        self.asl_m0_scans.setRange(0, 100)
+        self.asl_m0_scans.setValue(1)
+        self.asl_m0_scans.setToolTip(
+            "Images without inversion at the end, for ΔM/M0 and perfusion"
+        )
+        self.asl_inversion_slab_factor = self._parameter_spin(1.0, 100.0, 2.0, "×")
+        self.asl_inversion_slab_factor.setToolTip(
+            "Control inversion slab relative to the slice package thickness"
+        )
+        self.asl_flip_angle_deg = self._parameter_spin(0.1, 180.0, 90.0, "°")
+        (
+            self.asl_slice_orientation,
+            self.asl_read_gradient_axis,
+            self.asl_phase_gradient_axis,
+            self.asl_slice_gradient_axis,
+        ) = self._two_dimensional_orientation_controls("asl")
+        self.asl_slice_count = QSpinBox()
+        self.asl_slice_count.setRange(1, 128)
+        self.asl_slice_count.setValue(1)
+        self.asl_slice_thickness_mm = self._parameter_spin(0.05, 100.0, 6.0, " mm")
+        self.asl_slice_gap_mm = self._parameter_spin(0.0, 100.0, 0.0, " mm")
+        self.asl_slice_offset_mm = self._parameter_spin(-10000.0, 10000.0, 0.0, " mm")
+        self.asl_echo_time_ms = self._parameter_spin(0.01, 100_000.0, 15.0, " ms")
+        self.asl_echo_time_ms.setToolTip(
+            "Gradient-echo time; values below the shortest TE are raised. "
+            "Type 0 for the shortest"
+        )
+        self.asl_repetition_time_ms = self._parameter_spin(
+            0.1, 100_000_000.0, 4000.0, " ms"
+        )
+        self.asl_repetition_time_ms.setToolTip(
+            "Time between inversions. Type 0 for the shortest"
+        )
+        self.asl_dummy_scans = QSpinBox()
+        self.asl_dummy_scans.setRange(0, 1000)
+        self.asl_dummy_scans.setValue(1)
+        self.asl_dummy_scans.setToolTip(
+            "Control repetitions without ADC before the first image"
+        )
+        self.asl_spoiler_cycles_per_slice = self._parameter_spin(
+            0.0, 1000.0, 4.0, " cycles/slice"
+        )
+        self.asl_spoiler_duration_ms = self._parameter_spin(0.001, 1000.0, 2.0, " ms")
+        self.asl_timing_info = QLabel()
+        self.asl_timing_info.setWordWrap(True)
+        asl_form.addRow(asl_hint)
+        _add_form_section(asl_form, "Spatial encoding")
+        asl_form.addRow("Read matrix", self.asl_read_matrix)
+        asl_form.addRow("Phase matrix", self.asl_phase_matrix)
+        asl_form.addRow("Read FOV", self.asl_read_fov_mm)
+        asl_form.addRow("Phase FOV", self.asl_phase_fov_mm)
+        asl_form.addRow("Read offset", self.asl_read_offset_mm)
+        asl_form.addRow("Phase offset", self.asl_phase_offset_mm)
+        asl_form.addRow("Sampling bandwidth", self.asl_sampling_bandwidth_khz)
+        _add_form_section(asl_form, "Labelling")
+        asl_form.addRow("Inversion time (TI)", self.asl_inversion_time_ms)
+        asl_form.addRow("Control/label pairs", self.asl_label_control_pairs)
+        asl_form.addRow("M0 images", self.asl_m0_scans)
+        asl_form.addRow("Control slab width", self.asl_inversion_slab_factor)
+        asl_form.addRow("Flip angle", self.asl_flip_angle_deg)
+        _add_form_section(asl_form, "Slice selection")
+        asl_form.addRow("Plane preset", self.asl_slice_orientation)
+        asl_form.addRow("Read gradient direction", self.asl_read_gradient_axis)
+        asl_form.addRow("Phase gradient direction", self.asl_phase_gradient_axis)
+        asl_form.addRow("Slice gradient direction", self.asl_slice_gradient_axis)
+        asl_form.addRow("Slices", self.asl_slice_count)
+        asl_form.addRow("Slice thickness", self.asl_slice_thickness_mm)
+        asl_form.addRow("Slice gap", self.asl_slice_gap_mm)
+        asl_form.addRow("Slice package offset", self.asl_slice_offset_mm)
+        _add_form_section(asl_form, "Timing")
+        asl_form.addRow("Echo time (TE)", self.asl_echo_time_ms)
+        asl_form.addRow("Repetition time (TR)", self.asl_repetition_time_ms)
+        asl_form.addRow("Dummy scans", self.asl_dummy_scans)
+        asl_form.addRow("Shortest timing", self.asl_timing_info)
+        _add_form_section(asl_form, "Spoiling")
+        asl_form.addRow("Through-slice spoiler", self.asl_spoiler_cycles_per_slice)
+        asl_form.addRow("Spoiler duration", self.asl_spoiler_duration_ms)
+        self.asl_group.setVisible(False)
+        controls_layout.addWidget(self.asl_group)
 
         self.bssfp_group = QGroupBox("bSSFP acquisition (3D)")
         bssfp_form = _left_aligned_form(self.bssfp_group)
@@ -6538,6 +6822,7 @@ class SequenceSimulationWidget(QWidget):
             self.rare_slice_gradient_axis,
             self._rare_changed,
         )
+        self._connect_diffusion_perfusion_controls()
         self.csi_use_ernst_angle.toggled.connect(self._csi_changed)
         self.csi_rf_spoiling.toggled.connect(self._csi_changed)
         self.csi_spoil_after_readout.toggled.connect(self._csi_changed)
@@ -7209,6 +7494,16 @@ class SequenceSimulationWidget(QWidget):
         views.setTabToolTip(
             self.reconstruction_explorer_tab_index,
             "Browse reconstructed 2D, 3D, dynamic, and spectroscopic results.",
+        )
+
+        self.diffusion_perfusion_view = DiffusionPerfusionAnalysisView()
+        self.diffusion_perfusion_tab_index = views.addTab(
+            self.diffusion_perfusion_view, "Diffusion / ASL"
+        )
+        views.setTabToolTip(
+            self.diffusion_perfusion_tab_index,
+            "ADC, mean diffusivity and FA maps of a diffusion EPI run, or "
+            "ΔM/M0 and perfusion maps of a FAIR ASL run, with region values.",
         )
 
         probe_page = QWidget()
@@ -9648,6 +9943,8 @@ class SequenceSimulationWidget(QWidget):
             self.PRESS_SOURCE: self._load_press,
             self.INVERSION_RECOVERY_SOURCE: self._load_inversion_recovery,
             self.RARE_SOURCE: self._load_rare,
+            self.DIFFUSION_EPI_SOURCE: self._load_diffusion_epi,
+            self.FAIR_ASL_SOURCE: self._load_fair_asl,
             self.SLICE_FID_SOURCE: self._load_slice_fid,
             1: self._load_cartesian_epi,
             2: self._load_csi,
@@ -10297,6 +10594,12 @@ class SequenceSimulationWidget(QWidget):
         rare_selected = source_index == self.RARE_SOURCE
         self.rare_group.setVisible(rare_selected)
         self.rare_group.setEnabled(rare_selected)
+        dwi_selected = source_index == self.DIFFUSION_EPI_SOURCE
+        self.dwi_group.setVisible(dwi_selected)
+        self.dwi_group.setEnabled(dwi_selected)
+        asl_selected = source_index == self.FAIR_ASL_SOURCE
+        self.asl_group.setVisible(asl_selected)
+        self.asl_group.setEnabled(asl_selected)
         slice_fid_selected = source_index == self.SLICE_FID_SOURCE
         self.slice_fid_group.setVisible(slice_fid_selected)
         self.slice_fid_group.setEnabled(slice_fid_selected)
@@ -10578,6 +10881,14 @@ class SequenceSimulationWidget(QWidget):
                 self._ir_pulseq_parameters,
             ),
             self.RARE_SOURCE: (make_pulseq_rare, self._rare_pulseq_parameters),
+            self.DIFFUSION_EPI_SOURCE: (
+                make_pulseq_diffusion_epi,
+                self._dwi_pulseq_parameters,
+            ),
+            self.FAIR_ASL_SOURCE: (
+                make_pulseq_fair_asl,
+                self._asl_pulseq_parameters,
+            ),
             self.SLICE_FID_SOURCE: (
                 make_pulseq_slice_fid,
                 self._slice_fid_pulseq_parameters,
@@ -10672,6 +10983,10 @@ class SequenceSimulationWidget(QWidget):
                 (self.rare_echo_spacing_ms, plan.minimum_echo_spacing_s),
                 (self.rare_repetition_time_ms, plan.minimum_repetition_time_s),
             ]
+        elif source == self.DIFFUSION_EPI_SOURCE:
+            limits = list(self._dwi_timing_minimums_s().items())
+        elif source == self.FAIR_ASL_SOURCE:
+            limits = list(self._asl_timing_minimums_s().items())
         else:
             return None
         return {
@@ -13116,6 +13431,14 @@ class SequenceSimulationWidget(QWidget):
                 self.rare_read_gradient_axis,
                 self.rare_phase_gradient_axis,
             ),
+            self.DIFFUSION_EPI_SOURCE: (
+                self.dwi_read_gradient_axis,
+                self.dwi_phase_gradient_axis,
+            ),
+            self.FAIR_ASL_SOURCE: (
+                self.asl_read_gradient_axis,
+                self.asl_phase_gradient_axis,
+            ),
         }
         read_phase = controls.get(source_index)
         if read_phase is None:
@@ -13205,6 +13528,18 @@ class SequenceSimulationWidget(QWidget):
                 )
                 / 1000.0,
             )
+        if source_index in (self.DIFFUSION_EPI_SOURCE, self.FAIR_ASL_SOURCE):
+            prefix = self.OFFSET_FORM_PREFIXES[source_index]
+            count = getattr(self, f"{prefix}_slice_count").value()
+            return (
+                *self._diffusion_perfusion_fov_m(prefix),
+                (
+                    getattr(self, f"{prefix}_slice_thickness_mm").value() * count
+                    + getattr(self, f"{prefix}_slice_gap_mm").value()
+                    * max(0, count - 1)
+                )
+                / 1000.0,
+            )
         if source_index == self.RARE_SOURCE:
             return (
                 *self._rare_fov_m(),
@@ -13245,6 +13580,8 @@ class SequenceSimulationWidget(QWidget):
             self.EPSI_MGE_SOURCE,
             self.INVERSION_RECOVERY_SOURCE,
             self.RARE_SOURCE,
+            self.DIFFUSION_EPI_SOURCE,
+            self.FAIR_ASL_SOURCE,
         }:
             frame = self._two_dimensional_encoding_frame(source_index)
             scanner_extents = np.zeros(3, dtype=float)
@@ -13465,6 +13802,22 @@ class SequenceSimulationWidget(QWidget):
                 {
                     **self._slice_package_parameters("rare"),
                     **self._in_plane_offset_parameters("rare"),
+                },
+            ),
+            self.DIFFUSION_EPI_SOURCE: (
+                self._diffusion_perfusion_fov_m("dwi"),
+                (self.dwi_read_matrix, self.dwi_phase_matrix),
+                {
+                    **self._slice_package_parameters("dwi"),
+                    **self._in_plane_offset_parameters("dwi"),
+                },
+            ),
+            self.FAIR_ASL_SOURCE: (
+                self._diffusion_perfusion_fov_m("asl"),
+                (self.asl_read_matrix, self.asl_phase_matrix),
+                {
+                    **self._slice_package_parameters("asl"),
+                    **self._in_plane_offset_parameters("asl"),
                 },
             ),
             # CSI excites a single slice.
@@ -13760,6 +14113,373 @@ class SequenceSimulationWidget(QWidget):
         }
         parameters.update(self._shared_rf_parameters("rare"))
         return parameters
+
+    # --- Diffusion SE-EPI and FAIR ASL -------------------------------------
+
+    def _connect_diffusion_perfusion_controls(self):
+        for prefix, callback in (
+            ("dwi", self._dwi_changed),
+            ("asl", self._asl_changed),
+        ):
+            for name in (
+                "read_matrix",
+                "phase_matrix",
+                "read_fov_mm",
+                "phase_fov_mm",
+                "read_offset_mm",
+                "phase_offset_mm",
+                "sampling_bandwidth_khz",
+                "slice_count",
+                "slice_thickness_mm",
+                "slice_gap_mm",
+                "slice_offset_mm",
+                "echo_time_ms",
+                "repetition_time_ms",
+                "dummy_scans",
+                "spoiler_cycles_per_slice",
+                "spoiler_duration_ms",
+            ):
+                getattr(self, f"{prefix}_{name}").valueChanged.connect(callback)
+            self._connect_two_dimensional_orientation_controls(
+                getattr(self, f"{prefix}_slice_orientation"),
+                getattr(self, f"{prefix}_read_gradient_axis"),
+                getattr(self, f"{prefix}_phase_gradient_axis"),
+                getattr(self, f"{prefix}_slice_gradient_axis"),
+                callback,
+            )
+        for widget in (
+            self.dwi_diffusion_duration_ms,
+            self.dwi_crusher_cycles_per_slice,
+        ):
+            widget.valueChanged.connect(self._dwi_changed)
+        self.dwi_b_values.editingFinished.connect(self._dwi_changed)
+        self.dwi_directions.currentIndexChanged.connect(self._dwi_changed)
+        for widget in (
+            self.asl_inversion_time_ms,
+            self.asl_label_control_pairs,
+            self.asl_m0_scans,
+            self.asl_inversion_slab_factor,
+            self.asl_flip_angle_deg,
+        ):
+            widget.valueChanged.connect(self._asl_changed)
+
+    def _diffusion_perfusion_fov_m(self, prefix):
+        return (
+            getattr(self, f"{prefix}_read_fov_mm").value() / 1000.0,
+            getattr(self, f"{prefix}_phase_fov_mm").value() / 1000.0,
+        )
+
+    def _dwi_b_values_s_per_mm2(self):
+        """Parse the b-value field; raises ValueError for unusable input."""
+        tokens = [
+            token
+            for token in re.split(r"[,;\s]+", self.dwi_b_values.text().strip())
+            if token
+        ]
+        if not tokens:
+            raise ValueError("enter at least one b-value")
+        try:
+            values = tuple(float(token) for token in tokens)
+        except ValueError as exc:
+            raise ValueError(f"b-values must be numbers: {exc}") from exc
+        return values
+
+    def _dwi_pulseq_parameters(self):
+        duration_ms = self.dwi_diffusion_duration_ms.value()
+        return {
+            **self._sequence_geometry_parameters(self.DIFFUSION_EPI_SOURCE),
+            "sampling_bandwidth_hz": self.dwi_sampling_bandwidth_khz.value() * 1000.0,
+            "b_values_s_per_mm2": self._dwi_b_values_s_per_mm2(),
+            "diffusion_directions": self.dwi_directions.currentData(),
+            "diffusion_gradient_duration_s": (
+                duration_ms / 1000.0 if duration_ms > 0.0 else None
+            ),
+            "crusher_cycles_per_slice": self.dwi_crusher_cycles_per_slice.value(),
+            "echo_time_s": self.dwi_echo_time_ms.value() / 1000.0,
+            "repetition_time_s": self.dwi_repetition_time_ms.value() / 1000.0,
+            "dummy_scans": self.dwi_dummy_scans.value(),
+            "spoiler_cycles_per_slice": self.dwi_spoiler_cycles_per_slice.value(),
+            "spoiler_duration_s": self.dwi_spoiler_duration_ms.value() / 1000.0,
+            "nucleus": self.nucleus.currentText(),
+            "scanner_parameters": self.scanner_parameters.to_dict(),
+        }
+
+    def _asl_pulseq_parameters(self):
+        return {
+            **self._sequence_geometry_parameters(self.FAIR_ASL_SOURCE),
+            "sampling_bandwidth_hz": self.asl_sampling_bandwidth_khz.value() * 1000.0,
+            "inversion_time_s": self.asl_inversion_time_ms.value() / 1000.0,
+            "label_control_pairs": self.asl_label_control_pairs.value(),
+            "m0_scans": self.asl_m0_scans.value(),
+            "dummy_scans": self.asl_dummy_scans.value(),
+            "inversion_slab_factor": self.asl_inversion_slab_factor.value(),
+            "flip_angle_deg": self.asl_flip_angle_deg.value(),
+            "echo_time_s": self.asl_echo_time_ms.value() / 1000.0,
+            "repetition_time_s": self.asl_repetition_time_ms.value() / 1000.0,
+            "spoiler_cycles_per_slice": self.asl_spoiler_cycles_per_slice.value(),
+            "spoiler_duration_s": self.asl_spoiler_duration_ms.value() / 1000.0,
+            "nucleus": self.nucleus.currentText(),
+            "scanner_parameters": self.scanner_parameters.to_dict(),
+        }
+
+    def _dwi_timing_plans(self):
+        """Return ``(shortest-TE plan, plan at the form TE with shortest TR)``."""
+        parameters = self._dwi_pulseq_parameters()
+        shortest = make_pulseq_diffusion_epi(
+            **{**parameters, "echo_time_s": None, "repetition_time_s": None},
+            timing_only=True,
+        )
+        echo_time_s = max(parameters["echo_time_s"], shortest.minimum_echo_time_s)
+        at_te = make_pulseq_diffusion_epi(
+            **{**parameters, "echo_time_s": echo_time_s, "repetition_time_s": None},
+            timing_only=True,
+        )
+        return shortest, at_te
+
+    def _dwi_timing_minimums_s(self):
+        shortest, at_te = self._dwi_timing_plans()
+        return {
+            self.dwi_echo_time_ms: shortest.minimum_echo_time_s,
+            self.dwi_repetition_time_ms: at_te.minimum_repetition_time_s,
+        }
+
+    def _asl_timing_plans(self):
+        """Return ``(plan with shortest TE/TR, plan at form TE/TI)``."""
+        parameters = self._asl_pulseq_parameters()
+        shortest = make_pulseq_fair_asl(
+            **{
+                **parameters,
+                "echo_time_s": None,
+                "repetition_time_s": None,
+                "inversion_time_s": max(parameters["inversion_time_s"], 60.0),
+            },
+            timing_only=True,
+        )
+        at_form = make_pulseq_fair_asl(
+            **{
+                **parameters,
+                "echo_time_s": max(
+                    parameters["echo_time_s"], shortest.minimum_echo_time_s
+                ),
+                "inversion_time_s": max(
+                    parameters["inversion_time_s"], shortest.minimum_inversion_time_s
+                ),
+                "repetition_time_s": None,
+            },
+            timing_only=True,
+        )
+        return shortest, at_form
+
+    def _asl_timing_minimums_s(self):
+        shortest, at_form = self._asl_timing_plans()
+        return {
+            self.asl_echo_time_ms: shortest.minimum_echo_time_s,
+            self.asl_inversion_time_ms: shortest.minimum_inversion_time_s,
+            self.asl_repetition_time_ms: at_form.minimum_repetition_time_s,
+        }
+
+    _DIFFUSION_PERFUSION_TIMING_LABELS = {
+        "echo_time_ms": "TE",
+        "inversion_time_ms": "TI",
+        "repetition_time_ms": "TR",
+    }
+
+    def _resolve_diffusion_perfusion_timing(
+        self, prefix, title, minimums_fn, protected=None, keep_notes=False
+    ):
+        """Raise TE, TI and TR of the DWI or ASL form to their minimum.
+
+        Larger values are never reduced, as for FLASH and RARE. Returns
+        whether any control changed.
+        """
+        flag = f"_resolving_{prefix}_timing"
+        if getattr(self, flag) or self._restoring_session_run:
+            return False
+        setattr(self, flag, True)
+        notes: list[str] = []
+        try:
+            minimums = {}
+            for _ in range(4):
+                try:
+                    minimums = minimums_fn()
+                except Exception as exc:
+                    self._show_timing_status(title, "", notes, error=str(exc))
+                    return bool(notes)
+                changed = False
+                for control, minimum_s in minimums.items():
+                    label = self._timing_label_for(prefix, control)
+                    changed |= self._raise_timing_control(
+                        control, minimum_s, label, protected, notes
+                    )
+                if not changed:
+                    break
+            attribute = f"_{prefix}_timing_notes"
+            if notes or not keep_notes:
+                setattr(self, attribute, notes)
+            text = ", ".join(
+                f"{self._timing_label_for(prefix, control)} "
+                f"{minimum_s * 1e3:.5g} ms"
+                for control, minimum_s in minimums.items()
+            )
+            self._show_timing_status(
+                title,
+                f"Shortest possible: {text}.",
+                getattr(self, attribute, []),
+            )
+        finally:
+            setattr(self, flag, False)
+        return bool(notes)
+
+    def _timing_label_for(self, prefix, control):
+        for suffix, text in self._DIFFUSION_PERFUSION_TIMING_LABELS.items():
+            if getattr(self, f"{prefix}_{suffix}", None) is control:
+                return text
+        return control.objectName()
+
+    def _resolve_dwi_timing(self, protected=None, keep_notes=False):
+        return self._resolve_diffusion_perfusion_timing(
+            "dwi",
+            "Diffusion EPI",
+            self._dwi_timing_minimums_s,
+            protected=protected,
+            keep_notes=keep_notes,
+        )
+
+    def _resolve_asl_timing(self, protected=None, keep_notes=False):
+        return self._resolve_diffusion_perfusion_timing(
+            "asl",
+            "FAIR ASL",
+            self._asl_timing_minimums_s,
+            protected=protected,
+            keep_notes=keep_notes,
+        )
+
+    def _dwi_changed(self, *_):
+        selected = self.sequence_source.currentIndex() == self.DIFFUSION_EPI_SOURCE
+        if selected:
+            self._resolve_dwi_timing(protected=self.sender())
+            self.dwi_timing_settle_timer.start()
+        self._update_dwi_labels()
+        if selected:
+            self._request_generated_sequence_refresh()
+
+    def _asl_changed(self, *_):
+        selected = self.sequence_source.currentIndex() == self.FAIR_ASL_SOURCE
+        if selected:
+            self._resolve_asl_timing(protected=self.sender())
+            self.asl_timing_settle_timer.start()
+        self._update_asl_labels()
+        if selected:
+            self._request_generated_sequence_refresh()
+
+    def _settle_dwi_timing(self):
+        if self.sequence_source.currentIndex() != self.DIFFUSION_EPI_SOURCE:
+            return
+        if self._resolve_dwi_timing(protected=None, keep_notes=True):
+            self._update_dwi_labels()
+            self._request_generated_sequence_refresh()
+
+    def _settle_asl_timing(self):
+        if self.sequence_source.currentIndex() != self.FAIR_ASL_SOURCE:
+            return
+        if self._resolve_asl_timing(protected=None, keep_notes=True):
+            self._update_asl_labels()
+            self._request_generated_sequence_refresh()
+
+    def _update_dwi_labels(self):
+        if not hasattr(self, "dwi_timing_info"):
+            return
+        try:
+            shortest, at_te = self._dwi_timing_plans()
+        except Exception as exc:
+            self.dwi_timing_info.setText(f"Timing cannot be resolved: {exc}")
+            self.dwi_b_info.setText("")
+            return
+        self.dwi_timing_info.setText(
+            f"TE {shortest.minimum_echo_time_s * 1e3:.4g} ms, "
+            f"TR {at_te.minimum_repetition_time_s * 1e3:.5g} ms"
+        )
+        b_text = ", ".join(f"{b:g}" for b in sorted(set(at_te.b_values_s_per_mm2)))
+        self.dwi_b_info.setText(
+            f"δ {at_te.diffusion_gradient_duration_s * 1e3:.4g} ms, "
+            f"Δ {at_te.diffusion_gradient_separation_s * 1e3:.4g} ms, "
+            f"G {at_te.diffusion_gradient_amplitude_hz_per_m / 42.577478e3:.3g} mT/m "
+            f"(¹H); {at_te.repetitions} images (b = {b_text} s/mm²), "
+            f"scan {at_te.repetitions * self.dwi_repetition_time_ms.value() / 1e3:.4g} s "
+            "plus dummy scans"
+        )
+
+    def _update_asl_labels(self):
+        if not hasattr(self, "asl_timing_info"):
+            return
+        try:
+            shortest, at_form = self._asl_timing_plans()
+        except Exception as exc:
+            self.asl_timing_info.setText(f"Timing cannot be resolved: {exc}")
+            return
+        order = " ".join(
+            {"control": "C", "label": "L", "m0": "M0"}.get(kind, kind)
+            for kind in at_form.image_types
+        )
+        self.asl_timing_info.setText(
+            f"TE {shortest.minimum_echo_time_s * 1e3:.4g} ms, "
+            f"TI {shortest.minimum_inversion_time_s * 1e3:.4g} ms, "
+            f"TR {at_form.minimum_repetition_time_s * 1e3:.5g} ms; "
+            f"inversion slab {at_form.inversion_slab_thickness_m * 1e3:.3g} mm; "
+            f"images {order}"
+        )
+
+    def _load_diffusion_perfusion(self, prefix, title, builder, parameters_fn, name):
+        resolve = getattr(self, f"_resolve_{prefix}_timing")
+        update = getattr(self, f"_update_{prefix}_labels")
+        bandwidth = getattr(self, f"{prefix}_sampling_bandwidth_khz")
+        last_valid = f"_last_valid_{prefix}_bandwidth_khz"
+        try:
+            resolve(keep_notes=True)
+            update()
+            sequence = yield from self._build_generated_pulseq(
+                builder, parameters_fn(), name
+            )
+            self._sync_sampling_bandwidth_control(bandwidth, sequence)
+            setattr(self, last_valid, bandwidth.value())
+            update()
+            return True
+        except Exception as exc:
+            self._generated_pulseq_sequence = None
+            self.program = None
+            self._acquisition_compiled = None
+            self.acquisition = None
+            self.acquisition_frames = None
+            self.acquisition_volumes = None
+            self.spiral_acquisition = None
+            self.spectroscopic_acquisition = None
+            self._generation_error = f"Invalid {title} sequence: {exc}"
+            self._restore_sampling_bandwidth_after_failure(
+                bandwidth, getattr(self, last_valid), exc
+            )
+            return False
+
+    def _load_diffusion_epi(self):
+        return (
+            yield from self._load_diffusion_perfusion(
+                "dwi",
+                "diffusion EPI",
+                make_pulseq_diffusion_epi,
+                self._dwi_pulseq_parameters,
+                "internal-diffusion-se-epi-2d",
+            )
+        )
+
+    def _load_fair_asl(self):
+        return (
+            yield from self._load_diffusion_perfusion(
+                "asl",
+                "FAIR ASL",
+                make_pulseq_fair_asl,
+                self._asl_pulseq_parameters,
+                "internal-fair-asl-2d",
+            )
+        )
 
     def _ir_repetition_count(self):
         """Repetitions of the IR form, with "One TI series" resolved."""
@@ -14071,6 +14791,14 @@ class SequenceSimulationWidget(QWidget):
             )
         if source_index == self.RARE_SOURCE:
             return "rare", self._rare_pulseq_parameters(), "rare_2d.seq"
+        if source_index == self.DIFFUSION_EPI_SOURCE:
+            return (
+                "diffusion_epi",
+                self._dwi_pulseq_parameters(),
+                "diffusion_se_epi_2d.seq",
+            )
+        if source_index == self.FAIR_ASL_SOURCE:
+            return "fair_asl", self._asl_pulseq_parameters(), "fair_asl_2d.seq"
         raise ValueError("Select a generated sequence")
 
     def _slice_selection_changed(self, *_):
@@ -15017,6 +15745,8 @@ class SequenceSimulationWidget(QWidget):
             "slice_fid": make_pulseq_slice_fid,
             "inversion_recovery": make_pulseq_inversion_recovery,
             "rare": make_pulseq_rare,
+            "diffusion_epi": make_pulseq_diffusion_epi,
+            "fair_asl": make_pulseq_fair_asl,
             "bssfp_3d": make_pulseq_bssfp,
             "spectral_bssfp_3d": make_pulseq_spectral_selective_bssfp,
             "me_bssfp_3d": make_pulseq_me_bssfp,
@@ -16329,6 +17059,20 @@ class SequenceSimulationWidget(QWidget):
 
     def _build_phantom(self):
         source_index = self.object_source.currentIndex()
+        preset = (
+            self.motion_controls.preset_motion_phantom()
+            if hasattr(self, "motion_controls") and source_index != 2
+            else None
+        )
+        self._run_motion_phantom = preset
+        if preset is not None:
+            # DTI and perfusion motion presets bring their own phantom.
+            self.phantom = preset.phantom
+            self.phantom.metadata["field_strength_t"] = self.field_strength_t.value()
+            self.phantom.metadata["field_strength"] = self.field_strength_t.value()
+            self.phantom.metadata["nucleus"] = self.nucleus.currentText()
+            self.phantom.metadata["motion_phantom"] = preset.description
+            return
         if source_index == 0:
             designed = self._parameter_loop_phantom
             if designed is None:
@@ -18132,7 +18876,7 @@ class SequenceSimulationWidget(QWidget):
             self.live_preview_enabled,
             chunk_voxels,
             simulation_timestep_s=self.simulation_timestep_us.value() * 1e-6,
-            spin_sampling=self._configured_spin_sampling(),
+            spin_sampling=self._run_spin_sampling(),
             spoiler_mode=self.spoiler_mode,
             animation_time_resolution_s=animation_time_resolution_s,
             animation_maximum_frames=animation_maximum_frames,
@@ -18142,6 +18886,7 @@ class SequenceSimulationWidget(QWidget):
             receiver_noise=receiver_noise,
             motion=motion,
             motion_config=motion_config,
+            sequence_kernel=self.motion_controls.preset_sequence_kernel(),
         )
         self.worker.progress.connect(self._progress)
         self.worker.stage.connect(self._status_update)
@@ -18228,6 +18973,17 @@ class SequenceSimulationWidget(QWidget):
             max_parent_voxels,
             max(1, int(np.ceil(self.phantom.n_active / 32))),
         )
+
+    def _run_spin_sampling(self):
+        """Spin sampling of the next run; phantom motion presets set their own."""
+        counts = (
+            self.motion_controls.preset_spin_counts()
+            if hasattr(self, "motion_controls")
+            else None
+        )
+        if counts is not None:
+            return SpinSampling(counts, method="stratified")
+        return self._configured_spin_sampling()
 
     def _configured_spin_sampling(self):
         counts = (
@@ -18384,6 +19140,8 @@ class SequenceSimulationWidget(QWidget):
         if clear_reconstruction:
             self.reconstruction_explorer.clear(message)
             self._mark_reconstruction_ready(False)
+            self.diffusion_perfusion_view.clear(message)
+            self._mark_result_tab_ready(self.diffusion_perfusion_tab_index, False)
         if clear_spatial_magnetization:
             self.result_volume_viewer.clear(message)
         self.magnetization_animation_viewer.clear(
@@ -18759,6 +19517,7 @@ class SequenceSimulationWidget(QWidget):
             self.reconstruction_explorer.clear(
                 f"Interactive reconstruction unavailable: {exc}"
             )
+        self._show_diffusion_perfusion_analysis(result)
         if self.spectroscopic_acquisition is not None:
             self._show_spectroscopic_result(result)
         elif self.spiral_acquisition is not None:
@@ -19133,6 +19892,27 @@ class SequenceSimulationWidget(QWidget):
             )
             run.display_name = f"Loop {index}/{count} · {parameter.label} = {value}"
 
+    def _show_diffusion_perfusion_analysis(self, result):
+        """Fit ADC/DTI or FAIR maps when the run used such a sequence."""
+        definitions = (self.program.metadata or {}).get("definitions") or {}
+        if analysis_kind(definitions) is None or not result.adc_times_s.size:
+            self.diffusion_perfusion_view.clear(
+                "Run a Diffusion SE-EPI or FAIR ASL sequence to see ADC/FA or "
+                "ΔM/M0 and perfusion maps here."
+            )
+            self._mark_result_tab_ready(self.diffusion_perfusion_tab_index, False)
+            return
+        try:
+            analysis = analyze_diffusion_perfusion(
+                result, definitions, getattr(self, "_run_motion_phantom", None)
+            )
+        except Exception as exc:
+            self.diffusion_perfusion_view.clear(f"Analysis unavailable: {exc}")
+            self._mark_result_tab_ready(self.diffusion_perfusion_tab_index, False)
+            return
+        self.diffusion_perfusion_view.set_analysis(analysis)
+        self._mark_result_tab_ready(self.diffusion_perfusion_tab_index, True)
+
     def _mark_reconstruction_ready(self, ready):
         """Colour the Reconstruction Explorer tab green while it shows a new result."""
         self._mark_result_tab_ready(self.reconstruction_explorer_tab_index, ready)
@@ -19192,6 +19972,7 @@ class SequenceSimulationWidget(QWidget):
                 self._generated_pulseq_sequence
             ),
             "generated_sequence_source_index": self._generated_sequence_source_index,
+            "run_motion_phantom": getattr(self, "_run_motion_phantom", None),
             "sequence_generation_pending": self._sequence_generation_pending,
             "sequence_source_index": self.sequence_source.currentIndex(),
             "acquisition": self.acquisition,
@@ -19271,6 +20052,7 @@ class SequenceSimulationWidget(QWidget):
         self._generated_pulseq_sequence = self._snapshot_generated_sequence(
             state.get("generated_pulseq_sequence")
         )
+        self._run_motion_phantom = state.get("run_motion_phantom")
         self._generated_sequence_source_index = state.get(
             "generated_sequence_source_index"
         )
@@ -19332,6 +20114,8 @@ class SequenceSimulationWidget(QWidget):
             self._update_press_labels,
             self._update_ir_labels,
             self._update_rare_labels,
+            self._update_dwi_labels,
+            self._update_asl_labels,
             self._update_slice_fid_labels,
         ):
             update()

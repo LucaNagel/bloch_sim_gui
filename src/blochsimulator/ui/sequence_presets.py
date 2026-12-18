@@ -26,8 +26,10 @@ STARTUP_PRESET_KEY = "sequence/startup_preset"
 
 # Control prefixes owned by one sequence source each.
 SEQUENCE_CONTROL_PREFIXES = (
+    "asl_",
     "bssfp_",
     "csi_",
+    "dwi_",
     "epi_",
     "epsi_",
     "fid_",

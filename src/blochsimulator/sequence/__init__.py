@@ -241,6 +241,8 @@ from .inversion_recovery import (
     InversionRecoveryTimingPlan,
     make_pulseq_inversion_recovery,
 )
+from .asl import make_pulseq_fair_asl
+from .diffusion_epi import make_pulseq_diffusion_epi
 from .rare import (
     RARE_PHASE_ENCODING_ORDERS,
     RARE_REFOCUSING_PULSE_TYPES,
@@ -435,6 +437,8 @@ __all__ = [
     "RareTimingPlan",
     "default_rare_effective_echo",
     "make_pulseq_rare",
+    "make_pulseq_diffusion_epi",
+    "make_pulseq_fair_asl",
     "rare_echo_segments",
     "slice_acquisition_order",
     "slice_inversion_times",

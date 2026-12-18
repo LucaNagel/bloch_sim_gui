@@ -9,6 +9,7 @@ flow + diffusion, and Mouse-phantom Lagrangian override) plus execution and
 
 from __future__ import annotations
 
+import copy
 from dataclasses import replace
 from typing import Dict, Optional, Tuple
 
@@ -43,7 +44,28 @@ MOTION_PRESETS: Tuple[Tuple[str, str], ...] = (
     ("diffusion", "Free Brownian diffusion (ADC)"),
     ("flow_and_diffusion", "Flow + Diffusion (combined)"),
     ("mouse_perfusion_override", "Mouse perfusion (Lagrangian override)"),
+    ("dti_phantom", "DTI phantom (ADC vials, diffusion EPI)"),
+    ("perfusion_phantom", "Perfusion phantom (circulating fluid, ASL)"),
 )
+
+# Presets that bring their own phantom: it replaces the phantom selected under
+# Simulation object while the preset is active.
+PHANTOM_PRESETS = ("dti_phantom", "perfusion_phantom")
+# (in-plane spins per axis, spins through the slice) per phantom preset.
+PHANTOM_PRESET_SPINS = {"dti_phantom": (16, 1), "perfusion_phantom": (3, 8)}
+
+
+def moving_metal_available() -> bool:
+    """Whether the Metal moving-spin backend can run on this machine."""
+    try:
+        from ..moving_metal_cy import is_metal_available
+    except Exception:
+        return False
+    try:
+        return bool(is_metal_available())
+    except Exception:
+        return False
+
 
 # Typical apparent diffusion coefficients in 10^-3 mm^2/s (= 10^-9 m^2/s).
 DIFFUSION_TISSUE_PRESETS: Tuple[Tuple[str, Optional[float]], ...] = (
@@ -161,6 +183,7 @@ class MotionPresetWidget(QGroupBox):
         super().__init__("Spin motion", parent)
         self._phantom = None
         self._user_edited_diffusivity = False
+        self._preset_phantom_cache: Dict[tuple, object] = {}
         self._build_ui()
         self._update_visibility()
 
@@ -351,6 +374,62 @@ class MotionPresetWidget(QGroupBox):
         mouse_form.addRow(self.mouse_override_breathing)
         root.addWidget(self.mouse_override_widget)
 
+        # --- Built-in motion phantoms (DTI / perfusion) ---
+        self.phantom_preset_widget = QWidget()
+        preset_form = QFormLayout(self.phantom_preset_widget)
+        preset_form.setContentsMargins(0, 0, 0, 0)
+        self.phantom_preset_description = QLabel()
+        self.phantom_preset_description.setWordWrap(True)
+        self.phantom_preset_inplane_spins = QSpinBox()
+        self.phantom_preset_inplane_spins.setRange(1, 64)
+        self.phantom_preset_inplane_spins.setValue(16)
+        self.phantom_preset_inplane_spins.setToolTip(
+            "Moving spins per voxel along each in-plane axis. Diffusion "
+            "gradients dephase spins within a voxel, so the ADC needs many "
+            "spins per voxel (16 × 16 recovers it within about 1 %)"
+        )
+        self.phantom_preset_inplane_spins.valueChanged.connect(self._emit_changed)
+        self.phantom_preset_slice_spins = QSpinBox()
+        self.phantom_preset_slice_spins.setRange(1, 64)
+        self.phantom_preset_slice_spins.setValue(1)
+        self.phantom_preset_slice_spins.setToolTip(
+            "Moving spins per voxel along the third axis (through the slice "
+            "for an axial slice)"
+        )
+        self.phantom_preset_slice_spins.valueChanged.connect(self._emit_changed)
+        self.phantom_preset_velocity_mm_s = _double_spin(
+            0.0, 100.0, 6.0, decimals=2, step=0.5, suffix=" mm/s"
+        )
+        self.phantom_preset_velocity_mm_s.setToolTip(
+            "Upward pore velocity of the fluid in the gel chamber; it "
+            "returns downward through the tube. Perfusion grows with fluid "
+            "fraction × velocity"
+        )
+        self.phantom_preset_velocity_mm_s.valueChanged.connect(self._emit_changed)
+        self.phantom_preset_velocity_label = QLabel("Fluid velocity")
+        self.phantom_preset_use_metal = QCheckBox("Run on the Metal GPU")
+        self.phantom_preset_use_metal.setToolTip(
+            "Moving spins on the Apple GPU, about 17× faster than the CPU "
+            "backend (relative difference about 1e-4). Without Metal the "
+            "selected sequence kernel runs on the CPU"
+        )
+        metal = moving_metal_available()
+        self.phantom_preset_use_metal.setChecked(metal)
+        self.phantom_preset_use_metal.setEnabled(metal)
+        if not metal:
+            self.phantom_preset_use_metal.setText(
+                "Run on the Metal GPU (not available here)"
+            )
+        self.phantom_preset_use_metal.toggled.connect(self._emit_changed)
+        preset_form.addRow(self.phantom_preset_description)
+        preset_form.addRow("In-plane spins/voxel", self.phantom_preset_inplane_spins)
+        preset_form.addRow("Third-axis spins/voxel", self.phantom_preset_slice_spins)
+        preset_form.addRow(
+            self.phantom_preset_velocity_label, self.phantom_preset_velocity_mm_s
+        )
+        preset_form.addRow(self.phantom_preset_use_metal)
+        root.addWidget(self.phantom_preset_widget)
+
         # --- Shared execution & snapshot controls ---
         self.execution_widget = QWidget()
         exec_form = QFormLayout(self.execution_widget)
@@ -395,6 +474,61 @@ class MotionPresetWidget(QGroupBox):
         idx = self.preset_combo.findData(str(key))
         if idx >= 0:
             self.preset_combo.setCurrentIndex(idx)
+
+    def is_phantom_preset(self) -> bool:
+        """Whether the active preset brings its own phantom."""
+        return self.current_preset_key() in PHANTOM_PRESETS
+
+    def preset_motion_phantom(self):
+        """The preset's :class:`MotionPhantom`, or None for other presets.
+
+        The phantom is built once per preset and velocity; every call returns
+        a fresh :class:`~blochsimulator.phantom.Phantom` copy so the run can
+        change its metadata.
+        """
+        key = self.current_preset_key()
+        if key not in PHANTOM_PRESETS:
+            return None
+        from ..motion_phantoms import (
+            make_diffusion_phantom,
+            make_perfusion_flow_phantom,
+        )
+
+        if key == "dti_phantom":
+            cache_key = (key,)
+        else:
+            cache_key = (
+                key,
+                round(float(self.phantom_preset_velocity_mm_s.value()), 6),
+            )
+        cached = self._preset_phantom_cache.get(cache_key)
+        if cached is None:
+            if key == "dti_phantom":
+                cached = make_diffusion_phantom()
+            else:
+                cached = make_perfusion_flow_phantom(
+                    pore_velocity_m_s=float(self.phantom_preset_velocity_mm_s.value())
+                    * 1e-3
+                )
+            self._preset_phantom_cache = {cache_key: cached}
+        return replace(cached, phantom=copy.deepcopy(cached.phantom))
+
+    def preset_spin_counts(self) -> Optional[Tuple[int, int, int]]:
+        """Spins per voxel ``(x, y, z)`` for phantom presets, else None."""
+        if not self.is_phantom_preset():
+            return None
+        n = int(self.phantom_preset_inplane_spins.value())
+        return (n, n, int(self.phantom_preset_slice_spins.value()))
+
+    def preset_sequence_kernel(self) -> Optional[str]:
+        """``"metal"`` when a phantom preset runs on the GPU, else None."""
+        if (
+            self.is_phantom_preset()
+            and self.phantom_preset_use_metal.isEnabled()
+            and self.phantom_preset_use_metal.isChecked()
+        ):
+            return "metal"
+        return None
 
     def set_phantom_context(self, phantom) -> None:
         self._phantom = phantom
@@ -487,6 +621,17 @@ class MotionPresetWidget(QGroupBox):
                 f"{self.plug_vz.value():g}) cm/s + "
                 f"D={self.diffusivity_e3_mm2_s.value():g}×10⁻³ mm²/s"
             )
+        if key in PHANTOM_PRESETS:
+            nx, ny, nz = self.preset_spin_counts()
+            device = "Metal GPU" if self.preset_sequence_kernel() else "CPU"
+            name = (
+                "DTI phantom"
+                if key == "dti_phantom"
+                else (
+                    f"Perfusion phantom, {self.phantom_preset_velocity_mm_s.value():g} mm/s"
+                )
+            )
+            return f"{name} ({nx}×{ny}×{nz} spins/voxel, {device})"
         if key == "mouse_perfusion_override":
             if not _is_mouse_phantom(target):
                 return "Mouse override (requires MousePerfusionPhantom)"
@@ -531,6 +676,16 @@ class MotionPresetWidget(QGroupBox):
                 cfg = phantom.build_moving_config(return_particle_snapshots=False)
                 return None, cfg, ()
             return None, None, ()
+
+        if key in PHANTOM_PRESETS:
+            # Millions of moving spins: no particle snapshots.
+            preset = self.preset_motion_phantom()
+            mcfg = MovingSpinConfig(
+                motion_timestep_s=dt_s,
+                seed=seed,
+                return_particle_snapshots=False,
+            )
+            return preset.motion, mcfg, ()
 
         if key == "mouse_perfusion_override":
             if not _is_mouse_phantom(phantom):
@@ -657,6 +812,14 @@ class MotionPresetWidget(QGroupBox):
             "motion_seed": int(self.motion_seed.value()),
             "capture_snapshots": bool(self.capture_snapshots.isChecked()),
             "auto_snapshot_frames": int(self.auto_snapshot_frames.value()),
+            "phantom_preset_inplane_spins": int(
+                self.phantom_preset_inplane_spins.value()
+            ),
+            "phantom_preset_slice_spins": int(self.phantom_preset_slice_spins.value()),
+            "phantom_preset_velocity_mm_s": float(
+                self.phantom_preset_velocity_mm_s.value()
+            ),
+            "phantom_preset_use_metal": bool(self.phantom_preset_use_metal.isChecked()),
         }
 
     def restore_state(self, state: Optional[Dict[str, object]]) -> None:
@@ -687,6 +850,10 @@ class MotionPresetWidget(QGroupBox):
             self.motion_seed,
             self.capture_snapshots,
             self.auto_snapshot_frames,
+            self.phantom_preset_inplane_spins,
+            self.phantom_preset_slice_spins,
+            self.phantom_preset_velocity_mm_s,
+            self.phantom_preset_use_metal,
         )
         prev = [w.blockSignals(True) for w in widgets]
         try:
@@ -708,6 +875,7 @@ class MotionPresetWidget(QGroupBox):
                 ("breath_sigma_mm", self.breath_sigma_mm),
                 ("diffusivity_e3_mm2_s", self.diffusivity_e3_mm2_s),
                 ("motion_timestep_ms", self.motion_timestep_ms),
+                ("phantom_preset_velocity_mm_s", self.phantom_preset_velocity_mm_s),
             ):
                 if key in state and state[key] is not None:
                     spin.setValue(float(state[key]))
@@ -715,6 +883,8 @@ class MotionPresetWidget(QGroupBox):
                 ("mouse_override_particles", self.mouse_override_particles),
                 ("motion_seed", self.motion_seed),
                 ("auto_snapshot_frames", self.auto_snapshot_frames),
+                ("phantom_preset_inplane_spins", self.phantom_preset_inplane_spins),
+                ("phantom_preset_slice_spins", self.phantom_preset_slice_spins),
             ):
                 if key in state and state[key] is not None:
                     spin.setValue(int(state[key]))
@@ -732,6 +902,7 @@ class MotionPresetWidget(QGroupBox):
                 ("mouse_override_recirculation", self.mouse_override_recirculation),
                 ("mouse_override_breathing", self.mouse_override_breathing),
                 ("capture_snapshots", self.capture_snapshots),
+                ("phantom_preset_use_metal", self.phantom_preset_use_metal),
             ):
                 if key in state and state[key] is not None:
                     cb.setChecked(bool(state[key]))
@@ -742,6 +913,16 @@ class MotionPresetWidget(QGroupBox):
         self.motion_changed.emit()
 
     def _on_preset_changed(self, *_args) -> None:
+        key = self.current_preset_key()
+        if key in PHANTOM_PRESET_SPINS:
+            inplane, through = PHANTOM_PRESET_SPINS[key]
+            for spin, value in (
+                (self.phantom_preset_inplane_spins, inplane),
+                (self.phantom_preset_slice_spins, through),
+            ):
+                spin.blockSignals(True)
+                spin.setValue(value)
+                spin.blockSignals(False)
         self._update_visibility()
         self.motion_changed.emit()
 
@@ -780,6 +961,24 @@ class MotionPresetWidget(QGroupBox):
         self.breathing_widget.setVisible(key == "breathing")
         self.diffusion_widget.setVisible(key in ("diffusion", "flow_and_diffusion"))
         self.mouse_override_widget.setVisible(key == "mouse_perfusion_override")
+        phantom_preset = key in PHANTOM_PRESETS
+        self.phantom_preset_widget.setVisible(phantom_preset)
+        self.phantom_preset_velocity_mm_s.setVisible(key == "perfusion_phantom")
+        self.phantom_preset_velocity_label.setVisible(key == "perfusion_phantom")
+        if key == "dti_phantom":
+            self.phantom_preset_description.setText(
+                "Water cylinder (ADC 2.0e-3 mm²/s) with six vials from 0.3 to "
+                "1.8e-3 mm²/s and an anisotropic centre vial (FA 0.8, fast "
+                "axis x); 48 × 48 voxels, FOV 150 mm. Use with Diffusion "
+                "SE-EPI."
+            )
+        elif key == "perfusion_phantom":
+            self.phantom_preset_description.setText(
+                "Gel chamber (Ø 48 mm) in four sectors with fluid fractions "
+                "3, 6, 9 and 12 %, flowing upward; the fluid returns through "
+                "a tube. 32 × 32 × 20 voxels, FOV 80 × 80 × 60 mm. Use with "
+                "FAIR ASL in an axial slice."
+            )
 
         override_is_lag = str(self.mouse_override_mode.currentData()) == "lagrangian"
         for w in (
@@ -794,7 +993,10 @@ class MotionPresetWidget(QGroupBox):
             key == "mouse_perfusion_override" and override_is_lag
         )
         self.execution_widget.setVisible(show_exec)
-        self.auto_snapshot_frames.setEnabled(self.capture_snapshots.isChecked())
+        self.capture_snapshots.setEnabled(not phantom_preset)
+        self.auto_snapshot_frames.setEnabled(
+            self.capture_snapshots.isChecked() and not phantom_preset
+        )
         self.motion_timestep_ms.setEnabled(True)
         self.motion_seed.setEnabled(True)
 
@@ -815,6 +1017,15 @@ class MotionPresetWidget(QGroupBox):
             self.context_banner.setText(
                 f"Active from Mouse Phantom: Lagrangian perfusion "
                 f"({part_desc}, {cfg.lagrangian_velocity_profile}{br})"
+            )
+            self.context_banner.show()
+        elif phantom_preset:
+            self.context_banner.setStyleSheet(
+                "QLabel { color: #2e7d32; font-size: 11px; }"
+            )
+            self.context_banner.setText(
+                "This preset brings its own phantom: it replaces the phantom "
+                "under Simulation object. No particle snapshots are kept."
             )
             self.context_banner.show()
         elif key == "mouse_perfusion_override" and not _is_mouse_phantom(self._phantom):
