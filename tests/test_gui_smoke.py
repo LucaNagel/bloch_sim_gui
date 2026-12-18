@@ -3005,3 +3005,13 @@ def test_slice_explorer_shows_pulse_and_profile_without_scrolling():
     assert scroll.verticalScrollBar().maximum() == 0
     assert explorer.plot_rf.height() > 140 and explorer.plot_profile.height() > 140
     scroll.close()
+
+
+def test_default_qsettings_are_isolated_from_user_preferences(tmp_path):
+    settings = QSettings("BlochSimulator", "BlochSimulator")
+    assert settings.format() == QSettings.IniFormat
+    assert settings.fileName().startswith(str(tmp_path))
+    settings.setValue("defaults/field_strength_t", 42.0)
+    settings.sync()
+    reloaded = QSettings("BlochSimulator", "BlochSimulator")
+    assert float(reloaded.value("defaults/field_strength_t")) == pytest.approx(42.0)

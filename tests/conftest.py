@@ -2,6 +2,8 @@
 
 import gc
 import os
+import sys
+import tempfile
 
 # GUI tests must not attempt to connect to the native window server in headless
 # environments. Keep an explicitly selected platform intact for local/Xvfb
@@ -11,10 +13,63 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pyqtgraph as pg
 from pyqtgraph.Qt import isQObjectAlive
 import pytest
-from PyQt5.QtCore import QEvent, Qt
+from PyQt5 import QtCore
+from PyQt5.QtCore import QEvent, QSettings, Qt
 from PyQt5.QtWidgets import QApplication
 
 from blochsimulator.memory import get_default_memory_policy, set_default_memory_policy
+
+
+_REAL_QSETTINGS = QSettings
+_INITIAL_QSETTINGS_DIR = tempfile.mkdtemp(prefix="blochsimulator-qsettings-")
+_REAL_QSETTINGS.setDefaultFormat(_REAL_QSETTINGS.IniFormat)
+_REAL_QSETTINGS.setPath(
+    _REAL_QSETTINGS.IniFormat, _REAL_QSETTINGS.UserScope, _INITIAL_QSETTINGS_DIR
+)
+_REAL_QSETTINGS.setPath(
+    _REAL_QSETTINGS.IniFormat, _REAL_QSETTINGS.SystemScope, _INITIAL_QSETTINGS_DIR
+)
+
+
+class _IsolatedQSettings(_REAL_QSETTINGS):
+    """Force non-file QSettings calls into IniFormat under the test directory.
+
+    PyQt5's two-argument ``QSettings(org, app)`` ignores ``setDefaultFormat``
+    on macOS and still opens ``NativeFormat`` (``~/Library/Preferences``),
+    which ignores ``setPath``. Routing those calls through the explicit
+    ``IniFormat`` constructor keeps tests away from real user preferences.
+    """
+
+    def __init__(self, *args, **kwargs):
+        if kwargs:
+            super().__init__(*args, **kwargs)
+            return
+        if len(args) >= 2 and isinstance(args[1], _REAL_QSETTINGS.Format):
+            # Explicit QSettings(fileName, format[, parent]).
+            super().__init__(*args)
+        elif args and isinstance(args[0], _REAL_QSETTINGS.Format):
+            fmt = (
+                _REAL_QSETTINGS.IniFormat
+                if args[0] == _REAL_QSETTINGS.NativeFormat
+                else args[0]
+            )
+            super().__init__(fmt, *args[1:])
+        elif args and isinstance(args[0], _REAL_QSETTINGS.Scope):
+            super().__init__(_REAL_QSETTINGS.IniFormat, *args)
+        elif args and isinstance(args[0], str):
+            super().__init__(
+                _REAL_QSETTINGS.IniFormat, _REAL_QSETTINGS.UserScope, *args
+            )
+        else:
+            app = QtCore.QCoreApplication.instance()
+            org = app.organizationName() if app is not None else ""
+            name = app.applicationName() if app is not None else ""
+            super().__init__(
+                _REAL_QSETTINGS.IniFormat, _REAL_QSETTINGS.UserScope, org, name, *args
+            )
+
+
+QtCore.QSettings = _IsolatedQSettings
 
 
 BATCHED_PYTEST_ENV = "BLOCHSIMULATOR_BATCHED_PYTEST"
@@ -22,7 +77,7 @@ _QT_APPLICATION = None
 
 
 @pytest.fixture(scope="session", autouse=True)
-def qt_application():
+def qt_application(tmp_path_factory):
     """Keep one QApplication alive for the complete test session.
 
     Recreating QApplication between tests while pyqtgraph objects are waiting
@@ -31,6 +86,17 @@ def qt_application():
     application and keeps it alive until the batch runner exits.
     """
     global _QT_APPLICATION
+
+    # Redirect default QSettings away from the user's real preferences before
+    # any widget is created.
+    session_settings_dir = str(tmp_path_factory.mktemp("qsettings"))
+    _REAL_QSETTINGS.setDefaultFormat(_REAL_QSETTINGS.IniFormat)
+    _REAL_QSETTINGS.setPath(
+        _REAL_QSETTINGS.IniFormat, _REAL_QSETTINGS.UserScope, session_settings_dir
+    )
+    _REAL_QSETTINGS.setPath(
+        _REAL_QSETTINGS.IniFormat, _REAL_QSETTINGS.SystemScope, session_settings_dir
+    )
 
     # pyqtgraph ViewBoxes contain Python/Qt reference cycles whose destruction
     # callbacks can enter already-deleted C++ widgets when automatic cyclic GC
@@ -119,6 +185,27 @@ def no_fundamental_change_dialog(monkeypatch):
         raise AssertionError(f"unexpected confirmation: {label} {old} -> {new}")
 
     monkeypatch.setattr(fundamental_inputs, "confirm_fundamental_change", refuse)
+
+
+@pytest.fixture(autouse=True)
+def isolate_qsettings(tmp_path, monkeypatch):
+    """Give each test its own QSettings directory under tmp_path."""
+    settings_dir = str(tmp_path / "qsettings")
+    _REAL_QSETTINGS.setDefaultFormat(_REAL_QSETTINGS.IniFormat)
+    _REAL_QSETTINGS.setPath(
+        _REAL_QSETTINGS.IniFormat, _REAL_QSETTINGS.UserScope, settings_dir
+    )
+    _REAL_QSETTINGS.setPath(
+        _REAL_QSETTINGS.IniFormat, _REAL_QSETTINGS.SystemScope, settings_dir
+    )
+    monkeypatch.setattr(QtCore, "QSettings", _IsolatedQSettings)
+    for module_name in (
+        "blochsimulator.ui.main_window",
+        "blochsimulator.ui.project_explorer",
+    ):
+        module = sys.modules.get(module_name)
+        if module is not None and hasattr(module, "QSettings"):
+            monkeypatch.setattr(module, "QSettings", _IsolatedQSettings)
 
 
 @pytest.fixture(autouse=True)
