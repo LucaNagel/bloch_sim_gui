@@ -887,6 +887,7 @@ class DynamicSpectralPhantom:
     chemical_shift_maps_ppm: Optional[Dict[str, np.ndarray]] = None
     voxel_washout: Optional[VoxelWashout] = None
     contrast_relaxation: Optional[ContrastRelaxation] = None
+    motion: Optional[object] = None
     positions: np.ndarray = field(init=False, repr=False)
 
     # Private adapters (the static spin-major adapter) lower this to one pool.
@@ -6508,8 +6509,70 @@ def _run_dynamic_sequence(program, phantom: DynamicSpectralPhantom, kwargs):
     if requested is None:
         requested = "production"
     internal = internal_dynamic_kernel(requested)
+
+    # Check if Lagrangian moving-spin transport is requested or configured on phantom
+    explicit_motion = kwargs.get("motion", None)
+    motion_config = kwargs.get("motion_config", None)
+    effective_motion = explicit_motion
+    if effective_motion is None:
+        if (
+            hasattr(phantom, "config")
+            and getattr(phantom.config, "transport_mode", "delayed_source")
+            == "lagrangian"
+            and hasattr(phantom, "build_vascular_motion")
+        ):
+            effective_motion = phantom.build_vascular_motion()
+            if motion_config is None and hasattr(phantom, "build_moving_config"):
+                motion_config = phantom.build_moving_config()
+        else:
+            effective_motion = getattr(phantom, "motion", None)
+
+    if effective_motion is not None:
+        from .motion import coerce_motion
+
+        comp_motion = coerce_motion(effective_motion)
+        if comp_motion is not None and comp_motion.is_active:
+            from .sequence import SequenceCompiler
+            from .sequence.moving_runner import run_moving_dynamic_backend
+
+            sim_dt = kwargs.get("simulation_timestep_s", DEFAULT_SIMULATION_TIMESTEP_S)
+            checkpoints_s = kwargs.get("checkpoints_s", ())
+            status_cb = kwargs.get("status_callback")
+            compile_started = perf_counter()
+            compiled = SequenceCompiler().compile(
+                program,
+                checkpoints_s=checkpoints_s,
+                simulation_timestep_s=sim_dt,
+                status_callback=status_cb,
+            )
+            seq_compile_s = perf_counter() - compile_started
+            mov_backend = "metal" if internal == "metal" else "moving_cpu"
+            num_threads = int(kwargs.get("num_threads") or 1)
+            if kwargs.get("use_parallel", True) and kwargs.get("num_threads") is None:
+                num_threads = max(1, os.cpu_count() or 1)
+            return run_moving_dynamic_backend(
+                program,
+                compiled,
+                phantom,
+                comp_motion,
+                backend=mov_backend,
+                config=motion_config,
+                signal_weighting=kwargs.get("signal_weighting", "voxel"),
+                spoiler_mode=kwargs.get("spoiler_mode", "ideal"),
+                checkpoint_dtype=kwargs.get("checkpoint_dtype") or np.float64,
+                num_threads=num_threads,
+                sequence_compile_s=seq_compile_s,
+                progress_callback=kwargs.get("progress_callback"),
+                preview_callback=kwargs.get("preview_callback"),
+                cancel_callback=kwargs.get("cancel_callback"),
+                status_callback=status_cb,
+            )
+
+    clean_kwargs = {
+        k: v for k, v in kwargs.items() if k not in {"motion", "motion_config"}
+    }
     result = _run_dynamic_sequence_passes(
-        program, phantom, {**kwargs, "sequence_kernel": internal}
+        program, phantom, {**clean_kwargs, "sequence_kernel": internal}
     )
     metadata = result.metadata
     path = metadata.get("sequence_kernel")

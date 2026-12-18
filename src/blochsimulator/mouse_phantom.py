@@ -396,6 +396,14 @@ class MousePerfusionConfig:
     dce_tofts_parameters: Dict = field(
         default_factory=lambda: dict(DEFAULT_TOFTS_PARAMETERS)
     )
+    # Transport solver mode: "delayed_source" (Eulerian voxelwise delayed inflow)
+    # or "lagrangian" (moving spin particles along VascularGraph on CPU/Metal GPU).
+    transport_mode: str = "delayed_source"
+    lagrangian_num_particles: int = 200_000
+    lagrangian_velocity_profile: str = "poiseuille"
+    lagrangian_recirculation: bool = True
+    lagrangian_motion_timestep_s: float = 1e-3
+    lagrangian_seed: int = 42
 
     @property
     def nephron_ph_active(self) -> bool:
@@ -605,6 +613,30 @@ class MousePerfusionConfig:
         if not 0.0 <= self.hematocrit < 1.0:
             raise ValueError("hematocrit must lie in [0, 1)")
         self.dce_tofts_parameters = tofts_parameters(self.dce_tofts_parameters)
+        self.transport_mode = str(self.transport_mode).strip().lower()
+        if self.transport_mode not in {"delayed_source", "lagrangian"}:
+            raise ValueError("transport_mode must be 'delayed_source' or 'lagrangian'")
+        if (
+            int(self.lagrangian_num_particles) != self.lagrangian_num_particles
+            or self.lagrangian_num_particles <= 0
+        ):
+            raise ValueError("lagrangian_num_particles must be a positive integer")
+        self.lagrangian_num_particles = int(self.lagrangian_num_particles)
+        self.lagrangian_velocity_profile = (
+            str(self.lagrangian_velocity_profile).strip().lower()
+        )
+        if self.lagrangian_velocity_profile not in {"plug", "poiseuille"}:
+            raise ValueError(
+                "lagrangian_velocity_profile must be 'plug' or 'poiseuille'"
+            )
+        self.lagrangian_recirculation = bool(self.lagrangian_recirculation)
+        self.lagrangian_motion_timestep_s = float(self.lagrangian_motion_timestep_s)
+        if (
+            not np.isfinite(self.lagrangian_motion_timestep_s)
+            or self.lagrangian_motion_timestep_s <= 0.0
+        ):
+            raise ValueError("lagrangian_motion_timestep_s must be positive and finite")
+        self.lagrangian_seed = int(self.lagrangian_seed) & 0xFFFFFFFF
 
     @property
     def injection_amount_umol(self) -> float:
@@ -695,6 +727,16 @@ class MousePerfusionConfig:
             restored["mouse_size_m"] = tuple(
                 legacy_fov * 0.5 * np.ptp(MOUSE_ATLAS_BOUNDS, axis=1)
             )
+        restored.setdefault("transport_mode", "delayed_source")
+        restored.setdefault("lagrangian_num_particles", cls.lagrangian_num_particles)
+        restored.setdefault(
+            "lagrangian_velocity_profile", cls.lagrangian_velocity_profile
+        )
+        restored.setdefault("lagrangian_recirculation", cls.lagrangian_recirculation)
+        restored.setdefault(
+            "lagrangian_motion_timestep_s", cls.lagrangian_motion_timestep_s
+        )
+        restored.setdefault("lagrangian_seed", cls.lagrangian_seed)
         config = cls(**restored)
         config.shape = tuple(config.shape)
         config.fov_m = tuple(config.fov_m)
@@ -1676,7 +1718,11 @@ class MousePerfusionPhantom(DynamicSpectralPhantom):
                 "injection_compound_label": injection_compound_label(
                     config.nucleus, config.injection_compound
                 ),
-                "transport_solver": "voxelwise_arrival_delay",
+                "transport_solver": (
+                    "lagrangian_moving_spins"
+                    if config.transport_mode == "lagrangian"
+                    else "voxelwise_arrival_delay"
+                ),
                 "transport_preview": "matches_sequence_source_timing",
                 "perfusion_preview_model": "delayed_inflow_with_exponential_clearance",
                 "renal_excretion_model": (
@@ -1686,7 +1732,13 @@ class MousePerfusionPhantom(DynamicSpectralPhantom):
                     else "solver_first_order_washout_with_urinary_compartment_sources"
                 ),
                 "breathing_model": (
-                    "preview_only" if config.breathing_enabled else "disabled"
+                    (
+                        "active_bloch"
+                        if config.transport_mode == "lagrangian"
+                        else "preview_only"
+                    )
+                    if config.breathing_enabled
+                    else "disabled"
                 ),
                 "ph_model": (
                     "z_ompd_nephron_segment_pools"
@@ -2603,6 +2655,325 @@ class MousePerfusionPhantom(DynamicSpectralPhantom):
         amplitude_m = self.config.breathing_amplitude_mm * 1e-3
         result[..., 2] = amplitude_m * np.sin(phase) * envelope
         return result
+
+    def build_breathing_motion(self):
+        """Return an active :class:`BreathingMotion` matching ``displacement_map_m``."""
+        if (
+            not self.config.breathing_enabled
+            or self.config.breathing_amplitude_mm == 0.0
+        ):
+            return None
+        from .motion import BreathingMotion
+
+        atlas_center_z = float(np.mean(MOUSE_ATLAS_BOUNDS[2]))
+        atlas_span_z = float(np.ptp(MOUSE_ATLAS_BOUNDS[2]))
+        mouse_size_z = float(self.config.mouse_size_m[2])
+        mouse_offset_z = float(self.config.mouse_offset_m[2])
+        env_center_m = (
+            mouse_offset_z + (0.08 - atlas_center_z) * mouse_size_z / atlas_span_z
+        )
+        env_sigma_m = 0.55 * mouse_size_z / atlas_span_z
+        return BreathingMotion(
+            rate_hz=float(self.config.breathing_rate_hz),
+            amplitude_m=(0.0, 0.0, float(self.config.breathing_amplitude_mm) * 1e-3),
+            phase_rad=float(self.config.breathing_phase_rad),
+            envelope_axis=2,
+            envelope_center_m=env_center_m,
+            envelope_sigma_m=env_sigma_m,
+        )
+
+    def build_moving_config(self, *, return_particle_snapshots: bool = False):
+        """Return a :class:`MovingSpinConfig` derived from ``self.config``."""
+        from .motion import MovingSpinConfig
+
+        return MovingSpinConfig(
+            motion_timestep_s=float(self.config.lagrangian_motion_timestep_s),
+            seed=int(self.config.lagrangian_seed),
+            return_particle_snapshots=bool(return_particle_snapshots),
+            num_particles=int(self.config.lagrangian_num_particles),
+        )
+
+    def build_vascular_motion(self):
+        """Compile ``self.vascular_graph`` and organ masks into ``CompositeMotion``.
+
+        Edge velocities are calibrated to match the phantom's physiological
+        circulation transit fractions and ``config.circulation_delay_s``.
+        """
+        from .motion import CompositeMotion, VascularPerfusionMotion
+
+        cfg = self.config
+        graph = self.vascular_graph
+        atlas_centers = np.mean(MOUSE_ATLAS_BOUNDS, axis=1)
+        atlas_spans = np.ptp(MOUSE_ATLAS_BOUNDS, axis=1)
+        mouse_size = np.asarray(cfg.mouse_size_m, dtype=np.float64)
+        mouse_offset = np.asarray(cfg.mouse_offset_m, dtype=np.float64)
+
+        def atlas_to_phys(pt):
+            return (
+                np.asarray(pt, dtype=np.float64) - atlas_centers
+            ) / atlas_spans * mouse_size + mouse_offset
+
+        edge_transit = {
+            "tail_venous_return": (0.00, 0.32),
+            "pulmonary_artery": (0.32, 0.46),
+            "pulmonary_vein": (0.46, 0.58),
+            "descending_aorta": (0.58, 0.78),
+            "aortic_arch": (0.58, 0.68),
+            "carotid_artery": (0.68, 0.92),
+            "hepatic_artery": (0.72, 0.92),
+            "left_renal_artery": (0.78, 0.96),
+            "right_renal_artery": (0.78, 0.96),
+            "cerebral_venous_return": (1.05, 1.28),
+            "hepatic_vein": (1.05, 1.25),
+            "left_renal_vein": (1.05, 1.22),
+            "right_renal_vein": (1.05, 1.22),
+            "vena_cava": (1.22, 1.38),
+        }
+
+        node_index = {node.name: idx for idx, node in enumerate(graph.nodes)}
+        n_nodes = len(graph.nodes)
+        n_edges = len(graph.edges)
+        circ_s = max(float(cfg.circulation_delay_s), 0.05)
+
+        seg_p0 = []
+        seg_dir = []
+        seg_len = []
+        seg_cum = []
+        edge_seg_offset = np.zeros(n_edges, dtype=np.int32)
+        edge_seg_count = np.zeros(n_edges, dtype=np.int32)
+        edge_dst_node = np.zeros(n_edges, dtype=np.int32)
+        edge_kind = np.zeros(n_edges, dtype=np.int32)
+        edge_total_len = np.zeros(n_edges, dtype=np.float64)
+        edge_radius = np.zeros(n_edges, dtype=np.float64)
+        edge_vel = np.zeros(n_edges, dtype=np.float64)
+        profile_exp_val = (
+            2.0 if cfg.lagrangian_velocity_profile == "poiseuille" else 0.0
+        )
+        edge_profile_exp = np.full(n_edges, profile_exp_val, dtype=np.float64)
+
+        outgoing_by_node: list[list[tuple[int, float]]] = [[] for _ in range(n_nodes)]
+
+        # Physiological flow weighting at systemic bifurcations
+        organ_flow_weights = {
+            "aortic_arch": max(1e-6, 0.16 * float(cfg.brain_perfusion_weight)),
+            "descending_aorta": max(
+                1e-6,
+                0.25 * float(cfg.liver_perfusion_weight)
+                + 0.5
+                * float(
+                    cfg.renal_cortex_perfusion_weight
+                    + cfg.renal_medulla_perfusion_weight
+                ),
+            ),
+            "hepatic_artery": max(1e-6, 0.25 * float(cfg.liver_perfusion_weight)),
+            "left_renal_artery": max(
+                1e-6,
+                0.25
+                * float(
+                    cfg.renal_cortex_perfusion_weight
+                    + cfg.renal_medulla_perfusion_weight
+                ),
+            ),
+            "right_renal_artery": max(
+                1e-6,
+                0.25
+                * float(
+                    cfg.renal_cortex_perfusion_weight
+                    + cfg.renal_medulla_perfusion_weight
+                ),
+            ),
+        }
+
+        for e_idx, edge in enumerate(graph.edges):
+            pts = np.asarray(
+                [atlas_to_phys(p) for p in edge.centerline], dtype=np.float64
+            )
+            edge_seg_offset[e_idx] = len(seg_len)
+            cum = 0.0
+            cnt = 0
+            for p_start, p_end in zip(pts[:-1], pts[1:]):
+                vec = p_end - p_start
+                length = float(np.linalg.norm(vec))
+                if length <= 1e-12:
+                    continue
+                seg_p0.append(p_start)
+                seg_dir.append(vec / length)
+                seg_len.append(length)
+                seg_cum.append(cum)
+                cum += length
+                cnt += 1
+            if cnt == 0:
+                seg_p0.append(pts[0])
+                seg_dir.append(np.array([0.0, 0.0, 1.0]))
+                seg_len.append(1e-6)
+                seg_cum.append(0.0)
+                cum = 1e-6
+                cnt = 1
+            edge_seg_count[e_idx] = cnt
+            edge_dst_node[e_idx] = node_index[edge.destination]
+            edge_kind[e_idx] = 0 if edge.kind == "arterial" else 1
+            edge_total_len[e_idx] = cum
+            edge_radius[e_idx] = float(edge.radius_m)
+
+            t0_frac, t1_frac = edge_transit.get(edge.name, (0.7, 0.9))
+            transit_s = max(1e-3, (t1_frac - t0_frac) * circ_s)
+            edge_vel[e_idx] = cum / transit_s
+
+            src_idx = node_index[edge.source]
+            w_flow = organ_flow_weights.get(edge.name, float(edge.relative_flow))
+            outgoing_by_node[src_idx].append((e_idx, max(w_flow, 1e-9)))
+
+        # Build CSR outgoing routing table per node
+        node_out_offset = np.zeros(n_nodes, dtype=np.int32)
+        node_out_count = np.zeros(n_nodes, dtype=np.int32)
+        out_edges_list = []
+        out_cdf_list = []
+        for n_idx in range(n_nodes):
+            items = outgoing_by_node[n_idx]
+            node_out_offset[n_idx] = len(out_edges_list)
+            node_out_count[n_idx] = len(items)
+            if items:
+                total_w = sum(w for _, w in items)
+                acc = 0.0
+                for e_idx, w in items:
+                    acc += w / total_w
+                    out_edges_list.append(e_idx)
+                    out_cdf_list.append(min(1.0, acc))
+                out_cdf_list[-1] = 1.0
+
+        # Build organ capillary voxel tables for organ_bed & lung_bed nodes
+        labels = np.asarray(self.anatomy_labels)
+        positions_3d = self.positions.reshape((*self.shape, 3))
+        organ_label_weights = {
+            "left_kidney": {
+                2: float(cfg.renal_cortex_perfusion_weight),
+                3: float(cfg.renal_medulla_perfusion_weight),
+            },
+            "right_kidney": {
+                4: float(cfg.renal_cortex_perfusion_weight),
+                5: float(cfg.renal_medulla_perfusion_weight),
+            },
+            "liver": {6: float(cfg.liver_perfusion_weight)},
+            "brain": {11: float(cfg.brain_perfusion_weight)},
+            "lungs": {7: 1.0},
+        }
+
+        node_organ_id = np.full(n_nodes, -1, dtype=np.int32)
+        node_pos_m = np.zeros((n_nodes, 3), dtype=np.float64)
+        node_capillary_mtt = np.zeros(n_nodes, dtype=np.float64)
+        node_extrav_rate = np.zeros(n_nodes, dtype=np.float64)
+        node_washout_rate = np.zeros(n_nodes, dtype=np.float64)
+
+        organ_names = []
+        organ_voxel_offset = []
+        organ_voxel_count = []
+        organ_voxel_pos_chunks = []
+        organ_voxel_cdf_chunks = []
+        vox_cursor = 0
+
+        for n_idx, node in enumerate(graph.nodes):
+            node_pos_m[n_idx] = atlas_to_phys(node.position)
+            if node.name in organ_label_weights:
+                label_map = organ_label_weights[node.name]
+                w_vol = np.zeros(self.shape, dtype=np.float64)
+                for lbl, weight in label_map.items():
+                    w_vol[labels == lbl] = max(weight, 0.0)
+                flat_idx = np.flatnonzero(w_vol.ravel() > 0.0)
+                if flat_idx.size > 0:
+                    org_id = len(organ_names)
+                    node_organ_id[n_idx] = org_id
+                    organ_names.append(node.name)
+                    organ_voxel_offset.append(vox_cursor)
+                    organ_voxel_count.append(int(flat_idx.size))
+                    vox_cursor += int(flat_idx.size)
+                    w_sel = w_vol.ravel()[flat_idx]
+                    cdf = np.cumsum(w_sel) / float(np.sum(w_sel))
+                    cdf[-1] = 1.0
+                    organ_voxel_pos_chunks.append(positions_3d.reshape(-1, 3)[flat_idx])
+                    organ_voxel_cdf_chunks.append(cdf)
+
+                    if node.kind == "lung_bed":
+                        # Pulmonary transit: fast pass-through without tissue trapping
+                        node_capillary_mtt[n_idx] = max(0.05, 0.12 * circ_s)
+                        node_extrav_rate[n_idx] = 0.0
+                        node_washout_rate[n_idx] = 0.0
+                    else:
+                        # Organ capillary bed: extravasation into tissue + tissue clearance
+                        node_capillary_mtt[n_idx] = max(0.15, 0.35 * circ_s)
+                        node_extrav_rate[n_idx] = 1.5
+                        node_washout_rate[n_idx] = float(cfg.tissue_clearance_s_inv)
+
+        inj_node_idx = next(
+            (i for i, nd in enumerate(graph.nodes) if nd.kind == "injection"), 0
+        )
+        inj_edge_idx = (
+            outgoing_by_node[inj_node_idx][0][0]
+            if outgoing_by_node[inj_node_idx]
+            else 0
+        )
+
+        rate_curve = (
+            self.pyruvate_inflow.rate_curve_s_inv
+            if self.pyruvate_inflow is not None
+            else _dose_rate_curve(cfg, delay_s=0.0)
+        )
+        pol_curve = (
+            self.pyruvate_inflow.polarization_curve
+            if self.pyruvate_inflow is not None
+            else None
+        )
+
+        vascular = VascularPerfusionMotion(
+            seg_p0=np.asarray(seg_p0, dtype=np.float64),
+            seg_dir=np.asarray(seg_dir, dtype=np.float64),
+            seg_len_m=np.asarray(seg_len, dtype=np.float64),
+            seg_cum_s_m=np.asarray(seg_cum, dtype=np.float64),
+            edge_seg_offset=edge_seg_offset,
+            edge_seg_count=edge_seg_count,
+            edge_dst_node=edge_dst_node,
+            edge_kind=edge_kind,
+            edge_total_len_m=edge_total_len,
+            edge_radius_m=edge_radius,
+            edge_mean_vel_m_s=edge_vel,
+            edge_profile_exp=edge_profile_exp,
+            edge_names=tuple(e.name for e in graph.edges),
+            node_out_offset=node_out_offset,
+            node_out_count=node_out_count,
+            node_organ_id=node_organ_id,
+            node_pos_m=node_pos_m,
+            node_capillary_mtt_s=node_capillary_mtt,
+            node_extrav_rate_s_inv=node_extrav_rate,
+            node_washout_rate_s_inv=node_washout_rate,
+            node_names=tuple(nd.name for nd in graph.nodes),
+            out_edges=np.asarray(out_edges_list, dtype=np.int32),
+            out_cdf=np.asarray(out_cdf_list, dtype=np.float64),
+            organ_voxel_offset=np.asarray(organ_voxel_offset, dtype=np.int32),
+            organ_voxel_count=np.asarray(organ_voxel_count, dtype=np.int32),
+            organ_voxel_pos_m=(
+                np.concatenate(organ_voxel_pos_chunks, axis=0)
+                if organ_voxel_pos_chunks
+                else np.zeros((0, 3), dtype=np.float64)
+            ),
+            organ_voxel_cdf=(
+                np.concatenate(organ_voxel_cdf_chunks, axis=0)
+                if organ_voxel_cdf_chunks
+                else np.zeros(0, dtype=np.float64)
+            ),
+            organ_names=tuple(organ_names),
+            injection_node_idx=int(inj_node_idx),
+            injection_edge_idx=int(inj_edge_idx),
+            rate_curve_s_inv=rate_curve,
+            polarization_curve=pol_curve,
+            injection_amount_mol=float(cfg.injection_amount_umol) * 1e-6,
+            velocity_profile=cfg.lagrangian_velocity_profile,
+            recirculation=bool(cfg.lagrangian_recirculation),
+            num_particles=int(cfg.lagrangian_num_particles),
+            timeline_offset_s=-float(self.kinetics_time_offset_s),
+        )
+        return CompositeMotion(
+            vascular=vascular,
+            breathing=self.build_breathing_motion(),
+        )
 
 
 def _has_tissue_water(phantom) -> bool:

@@ -93,6 +93,7 @@ class SequenceBytecode:
     n_rf_prop_builds: int
     n_rf_prop_applies: int
     n_rf_blocks_direct: int
+    op_t_start_s: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         ops = np.ascontiguousarray(self.ops, dtype=BLOCH_OP_DTYPE)
@@ -101,6 +102,12 @@ class SequenceBytecode:
         rf_steps = np.ascontiguousarray(self.rf_steps, dtype=BLOCH_RF_STEP_DTYPE)
         rf_steps.setflags(write=False)
         object.__setattr__(self, "rf_steps", rf_steps)
+        if self.op_t_start_s is not None:
+            t_arr = np.ascontiguousarray(self.op_t_start_s, dtype=np.float64)
+            if t_arr.shape != (ops.size,):
+                raise ValueError("op_t_start_s must have length equal to ops.size")
+            t_arr.setflags(write=False)
+            object.__setattr__(self, "op_t_start_s", t_arr)
 
     @property
     def n_ops(self) -> int:
@@ -204,6 +211,12 @@ def compile_bytecode(
     dt = compiled.dt_s
     rf = compiled.rf_hz
     grad = compiled.gradient_hz_per_m
+    interval_end_s = np.asarray(compiled.interval_end_s, dtype=np.float64)
+    interval_start_s = (
+        np.concatenate(([0.0], interval_end_s[:-1]))
+        if interval_end_s.size
+        else np.zeros(0, dtype=np.float64)
+    )
 
     crushes, adcs, checkpoints = _build_boundary_maps(compiled, ideal_crush)
 
@@ -282,6 +295,7 @@ def compile_bytecode(
             slot_of_key[key] = slot
 
     ops_list: List[tuple] = []
+    op_t_start_list: List[float] = []
     rf_steps_list: List[tuple] = []
     built_slots: set[int] = set()
     n_readout_trains = 0
@@ -291,16 +305,20 @@ def compile_bytecode(
 
     def emit_boundary(state_idx: int) -> None:
         # Exact boundary order: crusher -> ADC(s) -> checkpoint(s)
+        t_boundary = 0.0 if state_idx == 0 else float(interval_end_s[state_idx - 1])
         if state_idx in crushes:
             ops_list.append((OP_CRUSH, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+            op_t_start_list.append(t_boundary)
         if state_idx in adcs:
             for adc_idx in adcs[state_idx]:
                 ops_list.append((OP_ADC, 1, adc_idx, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+                op_t_start_list.append(t_boundary)
         if state_idx in checkpoints:
             for ckpt_idx in checkpoints[state_idx]:
                 ops_list.append(
                     (OP_CHECKPOINT, 1, ckpt_idx, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
                 )
+                op_t_start_list.append(t_boundary)
 
     # State 0 actions (before any interval)
     emit_boundary(0)
@@ -354,6 +372,7 @@ def compile_bytecode(
                             0.0,
                         )
                     )
+                    op_t_start_list.append(float(interval_start_s[i]))
                     built_slots.add(slot)
                     n_rf_prop_builds += 1
                 phasor = _match_rf_phasor(rf[i:end], ref_rf)
@@ -379,6 +398,7 @@ def compile_bytecode(
                         float(-phasor.imag),
                     )
                 )
+                op_t_start_list.append(float(interval_start_s[i]))
                 n_rf_prop_applies += 1
             else:
                 rf_base = len(rf_steps_list)
@@ -396,6 +416,7 @@ def compile_bytecode(
                 ops_list.append(
                     (OP_RF_BLOCK, count, rf_base, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
                 )
+                op_t_start_list.append(float(interval_start_s[i]))
                 n_rf_blocks_direct += 1
             emit_boundary(end)
             i = end
@@ -457,10 +478,12 @@ def compile_bytecode(
                             0.0,
                         )
                     )
+                    op_t_start_list.append(float(interval_start_s[i]))
                     n_readout_trains += 1
                     # ADCs for states (i+1)..j were emitted inside OP_READOUT_TRAIN;
                     # only emit any trailing checkpoint at state j.
                     if j in checkpoints:
+                        t_ckpt = float(interval_end_s[j - 1])
                         for ckpt_idx in checkpoints[j]:
                             ops_list.append(
                                 (
@@ -476,6 +499,7 @@ def compile_bytecode(
                                     0.0,
                                 )
                             )
+                            op_t_start_list.append(t_ckpt)
                     i = j
                     continue
 
@@ -494,11 +518,13 @@ def compile_bytecode(
                 0.0,
             )
         )
+        op_t_start_list.append(float(interval_start_s[i]))
         emit_boundary(i + 1)
         i += 1
 
     ops_arr = np.array(ops_list, dtype=BLOCH_OP_DTYPE)
     rf_arr = np.array(rf_steps_list, dtype=BLOCH_RF_STEP_DTYPE)
+    op_t_start_arr = np.array(op_t_start_list, dtype=np.float64)
     return SequenceBytecode(
         ops=ops_arr,
         rf_steps=rf_arr,
@@ -510,4 +536,5 @@ def compile_bytecode(
         n_rf_prop_builds=n_rf_prop_builds,
         n_rf_prop_applies=n_rf_prop_applies,
         n_rf_blocks_direct=n_rf_blocks_direct,
+        op_t_start_s=op_t_start_arr,
     )

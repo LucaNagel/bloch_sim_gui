@@ -152,6 +152,17 @@ extensions = [
         extra_link_args=fast_cpu_link_args,
         language="c",
     ),
+    Extension(
+        "blochsimulator.moving_cpu_cy",
+        sources=[
+            "src/blochsimulator/moving_cpu_wrapper.pyx",
+            "src/blochsimulator/bloch_moving_cpu.c",
+        ],
+        include_dirs=["src/blochsimulator"],
+        extra_compile_args=strict_compile_args,
+        extra_link_args=strict_link_args,
+        language="c",
+    ),
 ]
 
 if is_mac and not is_emscripten:
@@ -174,6 +185,19 @@ if is_mac and not is_emscripten:
             sources=[
                 "src/blochsimulator/dynamic_metal_wrapper.pyx",
                 "src/blochsimulator/bloch_dynamic_metal.m",
+            ],
+            include_dirs=["src/blochsimulator"],
+            extra_compile_args=["-O3", "-fobjc-arc"],
+            extra_link_args=["-framework", "Metal", "-framework", "Foundation"],
+            language="c",
+        )
+    )
+    extensions.append(
+        Extension(
+            "blochsimulator.moving_metal_cy",
+            sources=[
+                "src/blochsimulator/moving_metal_wrapper.pyx",
+                "src/blochsimulator/bloch_moving_metal.m",
             ],
             include_dirs=["src/blochsimulator"],
             extra_compile_args=["-O3", "-fobjc-arc"],

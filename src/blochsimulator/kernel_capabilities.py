@@ -276,6 +276,24 @@ def detect_kernel_capabilities() -> dict[str, dict[str, KernelCapability]]:
             dyn_metal_available = False
             dyn_metal_reason = f"Dynamic Metal probe failed: {exc}"
 
+    moving_cpu_available, _, _ = _extension_status(
+        "blochsimulator.moving_cpu_cy", ("run_moving_cpu",)
+    )
+    moving_metal_ext, _, moving_metal_mod = _extension_status(
+        "blochsimulator.moving_metal_cy",
+        ("is_metal_available", "metal_device_info", "run_moving_metal"),
+    )
+    moving_metal_available = False
+    if moving_metal_ext:
+        try:
+            moving_metal_available = bool(moving_metal_mod.is_metal_available())
+        except Exception:
+            moving_metal_available = False
+
+    dynamic_details["moving_spins_cpu"] = moving_cpu_available
+    metal_details["moving_spins_metal"] = moving_metal_available
+    dyn_metal_details["moving_spins_metal"] = moving_metal_available
+
     sequence = {
         # Production needs the strict extension for its fallback.
         "production": KernelCapability(

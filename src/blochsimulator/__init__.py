@@ -59,6 +59,15 @@ from .dynamic_phantom import (  # noqa: F401
     rasterize_kpl_regions,
     simulate_two_pool_kinetics,
 )
+from .motion import (  # noqa: F401
+    BreathingMotion,
+    CompositeMotion,
+    DiffusionMotion,
+    MovingSpinConfig,
+    ParticleSnapshot,
+    VascularPerfusionMotion,
+    VelocityFieldMotion,
+)
 from .mouse_phantom import (  # noqa: F401
     INJECTION_COMPOUNDS,
     MOUSE_TISSUE_LABELS,

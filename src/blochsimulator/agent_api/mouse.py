@@ -147,6 +147,30 @@ FIELD_DOCS: Dict[str, Tuple[str, str]] = {
         "",
         "1H DCE extended Tofts (Ktrans 1/min, ve, vp) per tissue",
     ),
+    "transport_mode": (
+        "",
+        "delayed_source (Eulerian local inflow) or lagrangian (moving spin particles along vessels)",
+    ),
+    "lagrangian_num_particles": (
+        "particles",
+        "number of Lagrangian bolus spin packets simulated when transport_mode is lagrangian",
+    ),
+    "lagrangian_velocity_profile": (
+        "",
+        "vessel cross-section velocity profile: poiseuille (parabolic) or plug (uniform)",
+    ),
+    "lagrangian_recirculation": (
+        "",
+        "whether venous return re-enters the right heart and recirculates",
+    ),
+    "lagrangian_motion_timestep_s": (
+        "s",
+        "maximum motion sub-step during long RF-free intervals in lagrangian mode",
+    ),
+    "lagrangian_seed": (
+        "",
+        "deterministic Philox PRNG seed for Lagrangian particle seeding and extravasation",
+    ),
 }
 
 # Metabolites a user may ask for that the mouse model has no pool for.

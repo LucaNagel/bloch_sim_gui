@@ -90,6 +90,8 @@ src/blochsimulator/dynamic_spin_major_wrapper.c
 src/blochsimulator/fast_cpu_wrapper.c
 src/blochsimulator/metal_wrapper.c
 src/blochsimulator/dynamic_metal_wrapper.c
+src/blochsimulator/moving_cpu_wrapper.c
+src/blochsimulator/moving_metal_wrapper.c
 
 # Generated test notebooks (can be generated from tests/test_notebook_export.py)
 test_mode_a.ipynb

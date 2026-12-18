@@ -2529,6 +2529,8 @@ class BlochSimulator:
         checkpoint_dtype=None,
         equilibrium_mz=None,
         precision: Optional[str] = None,
+        motion=None,
+        motion_config=None,
         _static_spin_major: Optional[bool] = None,
         _static_spin_major_output=None,
     ):
@@ -2685,9 +2687,37 @@ class BlochSimulator:
         longitudinal_equilibrium = "thermal" if equilibrium_active is None else "custom"
         static_output = None
         static_metadata = {}
+        from .motion import coerce_motion
+
+        active_motion = coerce_motion(
+            motion if motion is not None else getattr(phantom, "motion", None)
+        )
         if _static_spin_major_output is not None:
             # One component of a spectral spin-major run.
             static_output, static_metadata = _static_spin_major_output
+        elif active_motion is not None and active_motion.is_active:
+            from .sequence.moving_runner import run_moving_sequence_backend
+
+            mov_backend = "metal" if selected_kernel == "metal" else "moving_cpu"
+            static_output, static_metadata = run_moving_sequence_backend(
+                compiled,
+                phantom,
+                props,
+                active_motion,
+                backend=mov_backend,
+                config=motion_config,
+                signal_weighting=signal_weighting,
+                equilibrium_active=equilibrium_active,
+                sampling=sampling,
+                spoiler_mode=spoiler_mode,
+                checkpoint_dtype=checkpoint_dtype,
+                num_threads=native_threads,
+                sequence_compile_s=sequence_compile_s,
+                progress_callback=progress_callback,
+                preview_callback=preview_callback,
+                cancel_callback=cancel_callback,
+                status_callback=status_callback,
+            )
         elif selected_kernel in {"cpu_fast", "metal"}:
             from .sequence.fast_runner import run_fast_sequence_backend
 

@@ -1084,6 +1084,48 @@ class MousePhantomDesignerDialog(ExplicitAcceptDialog):
         bolus_form.addRow("Inflow time step", self.perfusion_timestep)
         injection_controls_layout.addWidget(bolus_group)
 
+        transport_group = QGroupBox("Spin transport physics")
+        self.transport_group = transport_group
+        transport_form = self._group_form(transport_group)
+        self.transport_mode = QComboBox()
+        self.transport_mode.addItem("Delayed local source (Eulerian)", "delayed_source")
+        self.transport_mode.addItem(
+            "Moving spins along vessels (Lagrangian GPU/CPU)", "lagrangian"
+        )
+        self.transport_mode.setToolTip(
+            "Delayed local source creates magnetization locally in each voxel. "
+            "Moving spins advects Lagrangian spin packets along the vascular graph, "
+            "preserving RF saturation history, gradient flow phase, extravasation, "
+            "and optional recirculation."
+        )
+        self.lagrangian_particles = QSpinBox()
+        self.lagrangian_particles.setRange(1_000, 5_000_000)
+        self.lagrangian_particles.setSingleStep(50_000)
+        self.lagrangian_particles.setToolTip(
+            "Number of Lagrangian bolus spin packets simulated across the injection."
+        )
+        self.lagrangian_profile = QComboBox()
+        self.lagrangian_profile.addItem("Poiseuille (laminar parabolic)", "poiseuille")
+        self.lagrangian_profile.addItem("Plug (uniform velocity)", "plug")
+        self.lagrangian_recirculation = QCheckBox("Venous return & recirculation")
+        self.lagrangian_recirculation.setToolTip(
+            "When enabled, venous return passes back through the right heart and "
+            "lungs into systemic circulation."
+        )
+        self.lagrangian_timestep = self._float_spin(
+            0.00005, 0.1, decimals=5, suffix=" s", step=0.0005
+        )
+        self.lagrangian_timestep.setToolTip(
+            "Maximum motion sub-step during long RF-free intervals."
+        )
+        self.transport_mode.currentIndexChanged.connect(self._transport_mode_changed)
+        transport_form.addRow("Transport model", self.transport_mode)
+        transport_form.addRow("Bolus particles", self.lagrangian_particles)
+        transport_form.addRow("Flow profile", self.lagrangian_profile)
+        transport_form.addRow("Motion sub-step", self.lagrangian_timestep)
+        transport_form.addRow(self.lagrangian_recirculation)
+        injection_controls_layout.addWidget(transport_group)
+
         clearance_group = QGroupBox("Clearance and renal excretion")
         self.clearance_group = clearance_group
         clearance_form = self._group_form(clearance_group)
@@ -1396,9 +1438,10 @@ class MousePhantomDesignerDialog(ExplicitAcceptDialog):
         motion_form.addRow("Phase at t=0", self.breathing_phase)
         motion_layout.addLayout(motion_form)
         motion_help = QLabel(
-            "The smooth displacement field is available for inspection and is "
-            "saved with the phantom. It is not yet applied to gradient phase in "
-            "the sequence solver; result metadata reports this explicitly."
+            "In delayed local source mode, breathing is preview-only. "
+            "When 'Moving spins along vessels (Lagrangian GPU/CPU)' is selected "
+            "in Injected perfusion, this displacement field actively modulates "
+            "spin positions and gradient phase in the Bloch solver."
         )
         motion_help.setWordWrap(True)
         motion_layout.addWidget(motion_help)
@@ -1813,12 +1856,31 @@ class MousePhantomDesignerDialog(ExplicitAcceptDialog):
         for key, spins in self.tofts_spins.items():
             for spin, value in zip(spins, config.dce_tofts_parameters[key]):
                 spin.setValue(value)
+        self.transport_mode.blockSignals(True)
+        self.transport_mode.setCurrentIndex(
+            max(0, self.transport_mode.findData(config.transport_mode))
+        )
+        self.transport_mode.blockSignals(False)
+        self.lagrangian_particles.setValue(int(config.lagrangian_num_particles))
+        self.lagrangian_profile.setCurrentIndex(
+            max(0, self.lagrangian_profile.findData(config.lagrangian_velocity_profile))
+        )
+        self.lagrangian_recirculation.setChecked(bool(config.lagrangian_recirculation))
+        self.lagrangian_timestep.setValue(float(config.lagrangian_motion_timestep_s))
+        self._transport_mode_changed()
         self.animation_time.setValue(
             config.injection_start_s - 0.1 * config.injection_duration_s
         )
         self._compound_selection_changed()
         self._update_dose_label()
         self._update_injection_summary()
+
+    def _transport_mode_changed(self, *_):
+        is_lag = str(self.transport_mode.currentData()) == "lagrangian"
+        self.lagrangian_particles.setEnabled(is_lag)
+        self.lagrangian_profile.setEnabled(is_lag)
+        self.lagrangian_recirculation.setEnabled(is_lag)
+        self.lagrangian_timestep.setEnabled(is_lag)
 
     def _update_dose_label(self, *_):
         dose_umol = (
@@ -1921,6 +1983,11 @@ class MousePhantomDesignerDialog(ExplicitAcceptDialog):
                 key: tuple(spin.value() for spin in spins)
                 for key, spins in self.tofts_spins.items()
             },
+            transport_mode=str(self.transport_mode.currentData()),
+            lagrangian_num_particles=int(self.lagrangian_particles.value()),
+            lagrangian_velocity_profile=str(self.lagrangian_profile.currentData()),
+            lagrangian_recirculation=self.lagrangian_recirculation.isChecked(),
+            lagrangian_motion_timestep_s=self.lagrangian_timestep.value(),
         )
         result = MousePerfusionConfig.from_dict(values)
         result.validate()
