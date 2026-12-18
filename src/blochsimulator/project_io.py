@@ -174,6 +174,23 @@ class _Arrays:
 
 
 def _encode(value, arrays, prefix="array"):
+    from .motion import ParticleSnapshot
+
+    if isinstance(value, ParticleSnapshot):
+        return {
+            "$particle_snapshot": {
+                "times_s": arrays.add(value.times_s, f"{prefix}_ps_t"),
+                "positions_m": arrays.add(value.positions_m, f"{prefix}_ps_pos"),
+                "magnetization": arrays.add(value.magnetization, f"{prefix}_ps_mag"),
+                "concentration": (
+                    None
+                    if value.concentration is None
+                    else arrays.add(value.concentration, f"{prefix}_ps_conc")
+                ),
+                "compartment": arrays.add(value.compartment, f"{prefix}_ps_comp"),
+                "weights": arrays.add(value.weights, f"{prefix}_ps_w"),
+            }
+        }
     if isinstance(value, np.ndarray):
         return arrays.add(value, prefix)
     if isinstance(value, np.generic):
@@ -190,6 +207,19 @@ def _encode(value, arrays, prefix="array"):
 
 
 def _decode(value, arrays):
+    if isinstance(value, dict) and set(value) == {"$particle_snapshot"}:
+        from .motion import ParticleSnapshot
+
+        payload = value["$particle_snapshot"]
+        conc_ref = payload.get("concentration")
+        return ParticleSnapshot(
+            times_s=_decode(payload["times_s"], arrays),
+            positions_m=_decode(payload["positions_m"], arrays),
+            magnetization=_decode(payload["magnetization"], arrays),
+            concentration=None if conc_ref is None else _decode(conc_ref, arrays),
+            compartment=_decode(payload["compartment"], arrays),
+            weights=_decode(payload["weights"], arrays),
+        )
     if isinstance(value, dict) and set(value) == {"$array"}:
         return np.array(arrays[value["$array"]], copy=True)
     if isinstance(value, dict) and set(value) == {"$tuple"}:

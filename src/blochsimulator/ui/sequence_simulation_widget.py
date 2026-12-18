@@ -217,6 +217,7 @@ from .spectral_spatial_designer import (
     SpectralSpatialScheduleDialog,
 )
 from .magnetization_viewer import MagnetizationViewer
+from .motion_controls import MotionPresetWidget
 from .run_progress import (
     LoopProgressEstimator,
     RunProgressEstimator,
@@ -1460,6 +1461,8 @@ class SequenceSimulationThread(QThread):
         animation_note="",
         sequence_reference_ppm=0.0,
         receiver_noise=None,
+        motion=None,
+        motion_config=None,
     ):
         super().__init__()
         self.simulator = simulator
@@ -1471,6 +1474,8 @@ class SequenceSimulationThread(QThread):
         self.nucleus = nucleus
         self.sequence_reference_ppm = float(sequence_reference_ppm)
         self.receiver_noise = receiver_noise or ReceiverNoise()
+        self.motion = motion
+        self.motion_config = motion_config
         self.live_preview = bool(live_preview)
         self.chunk_voxels = chunk_voxels
         self.simulation_timestep_s = simulation_timestep_s
@@ -1652,6 +1657,10 @@ class SequenceSimulationThread(QThread):
                     nucleus=self.nucleus,
                     sequence_reference_ppm=self.sequence_reference_ppm,
                 )
+            if self.motion is not None:
+                kwargs["motion"] = self.motion
+            if self.motion_config is not None:
+                kwargs["motion_config"] = self.motion_config
             main_started = time.perf_counter()
             result = simulate(self.program, self.phantom, **kwargs)
             main_runtime_s = time.perf_counter() - main_started
@@ -1676,6 +1685,11 @@ class SequenceSimulationThread(QThread):
                     )
                     replay_kwargs = dict(kwargs)
                     replay_kwargs["checkpoints_s"] = tuple(animation_times)
+                    if replay_kwargs.get("motion_config") is not None:
+                        replay_kwargs["motion_config"] = replace(
+                            replay_kwargs["motion_config"],
+                            return_particle_snapshots=False,
+                        )
                     # Animation replay is UI-only. A float32 staging buffer keeps
                     # its peak memory well below the scientific float64 result.
                     replay_kwargs["checkpoint_dtype"] = "float32"
@@ -5708,6 +5722,12 @@ class SequenceSimulationWidget(QWidget):
         self.open_phantom_button.clicked.connect(self._open_phantom_tab)
         object_form.addRow(self.open_phantom_button)
         controls_layout.addWidget(object_group)
+
+        self.motion_controls = MotionPresetWidget(self)
+        self.motion_controls.motion_changed.connect(
+            self._update_simulation_object_table
+        )
+        controls_layout.addWidget(self.motion_controls)
 
         self._built_in_object_widgets = (
             self.object_type,
@@ -10152,6 +10172,12 @@ class SequenceSimulationWidget(QWidget):
             )
         if sensitivity_parts:
             rows.append(("RF sensitivity", "; ".join(sensitivity_parts)))
+        if hasattr(self, "motion_controls"):
+            self.motion_controls.set_phantom_context(phantom)
+            if self.motion_controls.is_motion_active(phantom) or hasattr(
+                phantom, "build_vascular_motion"
+            ):
+                rows.append(("Spin motion", self.motion_controls.summary_text(phantom)))
         return rows
 
     def _update_simulation_object_table(self, *_):
@@ -18028,6 +18054,15 @@ class SequenceSimulationWidget(QWidget):
         try:
             self._build_phantom()
             checkpoints = self._checkpoint_seconds()
+            motion, motion_config, extra_snapshot_times = (
+                self.motion_controls.build_motion_and_config(
+                    self.phantom,
+                    self.program.duration_s,
+                    existing_checkpoints_s=tuple(checkpoints),
+                )
+            )
+            if extra_snapshot_times:
+                checkpoints = tuple(extra_snapshot_times)
             receiver_noise = self._checked_receiver_noise()
             (
                 animation_time_resolution_s,
@@ -18085,6 +18120,8 @@ class SequenceSimulationWidget(QWidget):
             animation_note=animation_note,
             sequence_reference_ppm=self.sequence_reference_ppm.value(),
             receiver_noise=receiver_noise,
+            motion=motion,
+            motion_config=motion_config,
         )
         self.worker.progress.connect(self._progress)
         self.worker.stage.connect(self._status_update)
@@ -18109,7 +18146,11 @@ class SequenceSimulationWidget(QWidget):
             self._run_progress = RunProgressEstimator(self._simulation_started_at)
         self._run_progress.report(done, total, now)
         done, total = self._run_progress.done, self._run_progress.total
-        if isinstance(self.phantom, DynamicSpectralPhantom):
+        if hasattr(self, "motion_controls") and self.motion_controls.is_motion_active(
+            self.phantom
+        ):
+            unit = "Particle"
+        elif isinstance(self.phantom, DynamicSpectralPhantom):
             unit = "Interval"
         else:
             unit = "Voxel"
@@ -18788,6 +18829,15 @@ class SequenceSimulationWidget(QWidget):
         if contract:
             details.append(contract_labels.get(contract, contract))
 
+        if metadata.get("transport_solver") == "lagrangian_moving_spins":
+            n_part = metadata.get("n_lagrangian_particles")
+            part_txt = f" ({int(n_part):,} particles)" if n_part else ""
+            details.append(f"Lagrangian moving spins{part_txt}")
+        elif metadata.get("motion_active"):
+            details.append("moving spins")
+        if metadata.get("breathing_model") == "active_bloch":
+            details.append("active breathing")
+
         if metadata.get("native_full_plan_enabled"):
             model = str(metadata.get("native_full_plan_model") or "").replace("-", " ")
             details.append(f"complete native plan{f' ({model})' if model else ''}")
@@ -19032,6 +19082,11 @@ class SequenceSimulationWidget(QWidget):
     def _session_run_state(self, *, phantom, **extra):
         state = {
             "receiver_noise": self.receiver_noise.get_state(),
+            "motion_configuration": (
+                self.motion_controls.get_state()
+                if hasattr(self, "motion_controls")
+                else {}
+            ),
             "program": replace(
                 self.program, metadata=copy.deepcopy(self.program.metadata)
             ),

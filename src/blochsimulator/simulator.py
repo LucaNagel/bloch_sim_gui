@@ -2103,6 +2103,8 @@ class BlochSimulator:
         spin_sampling=None,
         spoiler_mode: str = "ideal",
         checkpoint_dtype=None,
+        motion=None,
+        motion_config=None,
         _static_spin_major: Optional[bool] = None,
     ):
         """Simulate independent Lorentzian spectral components and sum signals.
@@ -2155,7 +2157,15 @@ class BlochSimulator:
             "sequence",
             self.sequence_kernel if sequence_kernel is None else sequence_kernel,
         )
-        if _use_static_spin_major(selected_kernel, _static_spin_major):
+        motion_active = False
+        if motion is not None:
+            from .motion import coerce_motion
+
+            coerced = coerce_motion(motion)
+            motion_active = bool(coerced is not None and coerced.is_active)
+        if not motion_active and _use_static_spin_major(
+            selected_kernel, _static_spin_major
+        ):
             static_outputs, static_metadata = self._run_static_spin_major(
                 program,
                 components,
@@ -2239,6 +2249,8 @@ class BlochSimulator:
                 spin_sampling=spin_sampling,
                 spoiler_mode=spoiler_mode,
                 checkpoint_dtype=checkpoint_dtype,
+                motion=motion,
+                motion_config=motion_config,
                 _static_spin_major_output=(
                     None
                     if static_outputs is None

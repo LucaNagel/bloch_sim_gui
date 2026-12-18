@@ -1287,11 +1287,33 @@ def run_moving_dynamic_backend(
     )
     total_sig = species_sig.sum(axis=0)
 
+    from . import physical_b1_field_arrays, physical_sequence_waveforms
+    from .acquisition import AcquisitionDimensions, detect_acquisitions
+
+    dimensions = AcquisitionDimensions.from_program(program)
+    detected_acquisitions = detect_acquisitions(program, compiled=compiled)
+    sequence_waveforms = physical_sequence_waveforms(program, str(phantom.nucleus))
+    physical_field_maps = physical_b1_field_arrays(phantom, sequence_waveforms)
+
     metadata = {
         **(getattr(program, "metadata", None) or {}),
+        "dynamic_phantom": True,
+        "phantom_metadata": dict(getattr(phantom, "metadata", None) or {}),
+        "phantom_family": (getattr(phantom, "metadata", None) or {}).get(
+            "phantom_family"
+        ),
         "phantom_name": getattr(phantom, "name", "Dynamic moving-spin phantom"),
         "phantom_shape": list(shape3),
         "phantom_fov_m": [float(v) for v in phantom.fov],
+        "phantom_voxel_volume_m3": (
+            float(phantom.voxel_volume_m3) if len(phantom.shape) == 3 else None
+        ),
+        "duration_s": float(compiled.duration_s),
+        "acquisition_dimensions": dimensions.to_metadata(),
+        **detected_acquisitions,
+        "sequence_definitions": dict(
+            (getattr(program, "metadata", None) or {}).get("definitions", {})
+        ),
         "nucleus": phantom.nucleus,
         "field_strength_t": float(phantom.field_strength),
         "signal_weighting": signal_weighting,
@@ -1363,4 +1385,6 @@ def run_moving_dynamic_backend(
         species_signal=species_sig,
         final_pool_magnetization=final_pool,
         checkpoint_pool_magnetization=ckpt_pool,
+        sequence_waveforms=sequence_waveforms,
+        physical_field_maps=physical_field_maps,
     )

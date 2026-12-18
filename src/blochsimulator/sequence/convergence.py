@@ -853,6 +853,18 @@ def estimate_dynamic_timestep_error(
         cancel_callback=cancel_callback,
         _voxel_indices=voxels,
     )
+    motion_excluded = False
+    if (
+        getattr(getattr(phantom, "config", None), "transport_mode", "delayed_source")
+        == "lagrangian"
+        or getattr(phantom, "motion", None) is not None
+    ):
+        from ..motion import CompositeMotion
+
+        # Evaluate local RF-splitting error on the selected extreme voxels using
+        # the Eulerian dynamic kernel without re-running full Lagrangian transport.
+        options["motion"] = CompositeMotion()
+        motion_excluded = True
     if spin_sampling is not None:
         options["spin_sampling"] = spin_sampling
     candidate, gold = (
@@ -890,21 +902,22 @@ def estimate_dynamic_timestep_error(
     )[worst_pool, voxel]
     metadata = gold.metadata
     intervals = metadata.get("compiled_interval_count", metadata.get("n_intervals"))
+    worst_probe = {
+        "voxel_index": voxel,
+        "position_m": [float(value) for value in np.asarray(phantom.positions)[voxel]],
+        "pool": phantom.pools[worst_pool].name,
+        "frequency_offset_hz": float(frequency),
+        "peak_magnetization": float(peaks[worst_pool, worst_voxel]),
+    }
+    if motion_excluded:
+        worst_probe["motion_excluded"] = True
     return TimestepErrorEstimate(
         status="truncated" if truncated else "checked",
         simulation_timestep_s=step,
         reference_timestep_s=reference,
         max_vector_error=float(errors[worst_checkpoint, worst_pool, worst_voxel]),
         worst_time_s=float(np.asarray(gold.checkpoint_times_s)[worst_checkpoint]),
-        worst_probe={
-            "voxel_index": voxel,
-            "position_m": [
-                float(value) for value in np.asarray(phantom.positions)[voxel]
-            ],
-            "pool": phantom.pools[worst_pool].name,
-            "frequency_offset_hz": float(frequency),
-            "peak_magnetization": float(peaks[worst_pool, worst_voxel]),
-        },
+        worst_probe=worst_probe,
         probe_count=int(voxels.size),
         checked_duration_s=float(checked.duration_s),
         sequence_duration_s=float(program.duration_s),

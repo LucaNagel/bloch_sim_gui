@@ -74,6 +74,11 @@ def capture_sequence_preset(widget) -> dict:
         "application_version": __version__,
         "controls": controls,
         "receiver_noise": widget.receiver_noise.get_state(),
+        "motion_configuration": (
+            widget.motion_controls.get_state()
+            if hasattr(widget, "motion_controls")
+            else {}
+        ),
         "rf_pulse": widget.rf_designer_pulse_state(),
         "spectral_spatial_pulse_library": (
             widget.spectral_spatial_pulse_library_state()
@@ -105,6 +110,8 @@ def apply_sequence_preset(widget, preset: dict) -> None:
     restore_widget_state(widget, controls, block_signals=True)
     if preset.get("receiver_noise"):
         widget.receiver_noise.restore_state(preset["receiver_noise"])
+    if preset.get("motion_configuration") and hasattr(widget, "motion_controls"):
+        widget.motion_controls.restore_state(preset["motion_configuration"])
     spoiler = preset.get("spoiler_configuration") or {}
     if spoiler:
         widget.set_spoiler_configuration(

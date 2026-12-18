@@ -26,7 +26,9 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from ..motion import ParticleSnapshot
 from ..units import NUCLEUS_GAMMA_HZ_PER_T, hz_to_ppm, ppm_to_hz
+from .particle_viewer import ParticleSnapshotViewerWidget
 from .widgets import compact_image_histogram
 
 try:
@@ -998,6 +1000,10 @@ class SequenceResultVolumeViewer(QWidget):
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
         self.volume = VolumeViewerWidget()
+        self.particle_viewer = ParticleSnapshotViewerWidget()
+        self.particle_tab_index = self.volume.tabs.addTab(
+            self.particle_viewer, "Particles & Compartments"
+        )
         layout.addWidget(self.volume)
         self.clear()
 
@@ -1008,6 +1014,8 @@ class SequenceResultVolumeViewer(QWidget):
         for control in (self.map_combo, self.state_combo, self.pool_combo):
             control.setEnabled(False)
         self.volume.set_volume(np.zeros((1, 1, 1)), fov_m=(1.0, 1.0, 1.0))
+        self.particle_viewer.clear()
+        self.volume.tabs.setTabText(self.particle_tab_index, "Particles & Compartments")
         self.volume.hide()
         self.status.setText(message)
         self.status.show()
@@ -1064,12 +1072,25 @@ class SequenceResultVolumeViewer(QWidget):
     def set_result(self, result, phantom, *, preserve_view=False) -> None:
         state_key = self.state_combo.currentData() if preserve_view else None
         pool_name = self.pool_combo.currentText() if preserve_view else "Sum"
+        map_choice = self.map_combo.currentText() if preserve_view else "Mz"
         self.result = result
         self.phantom = phantom
         run = next(
             (run for run in self._session_runs.values() if run.result is result), None
         )
         self._select_session_run(None if run is None else run.run_id)
+        has_concentration = (
+            result.metadata.get("final_pool_concentration") is not None
+            or result.metadata.get("checkpoint_pool_concentration") is not None
+        )
+        self.map_combo.blockSignals(True)
+        self.map_combo.clear()
+        map_items = ["Mz", "|Mxy|", "Mx", "My", "Mxy phase"]
+        if has_concentration:
+            map_items.append("Concentration")
+        self.map_combo.addItems(map_items)
+        self.map_combo.setCurrentIndex(max(0, self.map_combo.findText(map_choice)))
+        self.map_combo.blockSignals(False)
         self.state_combo.blockSignals(True)
         self.state_combo.clear()
         definitions = result.metadata.get("sequence_definitions", {})
@@ -1110,9 +1131,46 @@ class SequenceResultVolumeViewer(QWidget):
         self.state_combo.setEnabled(True)
         if definitions.get("MagnetizationOnly") and not preserve_view:
             self.map_combo.setCurrentText("|Mxy|")
+        snapshot = result.metadata.get("particle_snapshot")
+        if isinstance(snapshot, ParticleSnapshot):
+            self.particle_viewer.set_snapshot(
+                snapshot,
+                phantom=phantom,
+                pool_names=getattr(result, "pool_names", ()),
+            )
+            self.volume.tabs.setTabText(
+                self.particle_tab_index,
+                f"Particles & Compartments ({snapshot.compartment.shape[1]:,})",
+            )
+        else:
+            self.particle_viewer.clear()
+            self.volume.tabs.setTabText(
+                self.particle_tab_index, "Particles & Compartments"
+            )
         self.status.hide()
         self.volume.show()
         self._update()
+
+    def _concentration_map(self):
+        pool_index = self.pool_combo.currentIndex() - 1
+        if self.state_combo.currentIndex() == 0:
+            arr = self.result.metadata.get("final_pool_concentration")
+            if arr is None:
+                return None
+            conc = np.asarray(arr, dtype=float)
+            if pool_index >= 0 and pool_index < conc.shape[0]:
+                return conc[pool_index]
+            return np.sum(conc, axis=0)
+        checkpoint = self.state_combo.currentIndex() - 1
+        arr = self.result.metadata.get("checkpoint_pool_concentration")
+        if arr is None:
+            return None
+        conc = np.asarray(arr, dtype=float)
+        if checkpoint < 0 or checkpoint >= conc.shape[0]:
+            return None
+        if pool_index >= 0 and pool_index < conc.shape[1]:
+            return conc[checkpoint, pool_index]
+        return np.sum(conc[checkpoint], axis=0)
 
     def _magnetization(self):
         pool_index = self.pool_combo.currentIndex() - 1
@@ -1128,19 +1186,26 @@ class SequenceResultVolumeViewer(QWidget):
     def _update(self):
         if self.result is None:
             return
-        magnetization = self._magnetization()
-        mx, my, mz = (magnetization[..., index] for index in range(3))
         choice = self.map_combo.currentText()
-        if choice == "Mz":
-            data, unit = mz, ""
-        elif choice == "|Mxy|":
-            data, unit = np.hypot(mx, my), ""
-        elif choice == "Mx":
-            data, unit = mx, ""
-        elif choice == "My":
-            data, unit = my, ""
+        if choice == "Concentration":
+            conc_data = self._concentration_map()
+            if conc_data is not None:
+                data, unit = conc_data, "mM"
+            else:
+                data, unit = np.zeros(self.phantom.shape, dtype=float), "mM"
         else:
-            data, unit = np.arctan2(my, mx), "rad"
+            magnetization = self._magnetization()
+            mx, my, mz = (magnetization[..., index] for index in range(3))
+            if choice == "Mz":
+                data, unit = mz, ""
+            elif choice == "|Mxy|":
+                data, unit = np.hypot(mx, my), ""
+            elif choice == "Mx":
+                data, unit = mx, ""
+            elif choice == "My":
+                data, unit = my, ""
+            else:
+                data, unit = np.arctan2(my, mx), "rad"
         self.volume.set_volume(
             data,
             mask=self.phantom.mask,
@@ -1148,6 +1213,17 @@ class SequenceResultVolumeViewer(QWidget):
             name=choice,
             unit=unit,
         )
+        snapshot = self.result.metadata.get("particle_snapshot")
+        if isinstance(snapshot, ParticleSnapshot):
+            n_snaps = int(np.asarray(snapshot.times_s).size)
+            if n_snaps > 0:
+                if self.state_combo.currentIndex() == 0:
+                    target_frame = n_snaps - 1
+                else:
+                    target_frame = min(
+                        max(0, self.state_combo.currentIndex() - 1), n_snaps - 1
+                    )
+                self.particle_viewer.set_frame_index(target_frame)
 
 
 class SequenceMagnetizationAnimationViewer(QWidget):

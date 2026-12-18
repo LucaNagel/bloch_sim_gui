@@ -5921,6 +5921,12 @@ class BlochSimulatorGUI(QMainWindow):
             sequence_widget.receiver_noise.restore_state(
                 run.state.get("receiver_noise")
             )
+            if hasattr(sequence_widget, "motion_controls") and run.state.get(
+                "motion_configuration"
+            ):
+                sequence_widget.motion_controls.restore_state(
+                    run.state.get("motion_configuration")
+                )
             spoiler_configuration = run.state.get("spoiler_configuration", {})
             if spoiler_configuration:
                 sequence_widget.set_spoiler_configuration(
@@ -7577,6 +7583,12 @@ class BlochSimulatorGUI(QMainWindow):
                 if sequence_widget is not None
                 else {}
             ),
+            "motion_configuration": (
+                sequence_widget.motion_controls.get_state()
+                if sequence_widget is not None
+                and hasattr(sequence_widget, "motion_controls")
+                else {}
+            ),
             "sequence_rf_pulse": (
                 sequence_widget.rf_designer_pulse_state()
                 if sequence_widget is not None
@@ -7797,6 +7809,12 @@ class BlochSimulatorGUI(QMainWindow):
             )
             _restore_widget_state(sequence_widget, state.get("sequence_controls", {}))
             sequence_widget.receiver_noise.restore_state(state.get("receiver_noise"))
+            if hasattr(sequence_widget, "motion_controls") and state.get(
+                "motion_configuration"
+            ):
+                sequence_widget.motion_controls.restore_state(
+                    state.get("motion_configuration")
+                )
             spoiler_configuration = state.get("spoiler_configuration", {})
             if spoiler_configuration:
                 sequence_widget.set_spoiler_configuration(
