@@ -2530,7 +2530,14 @@ def detect_acquisitions(program: SequenceProgram, *, compiled) -> dict:
 def _adc_gradient_moment_origins(
     program: SequenceProgram, compiled, adc_events=None
 ) -> np.ndarray:
-    """Return cumulative scanner moments at the RF preceding each ADC event."""
+    """Return the moment origin ``k = M - origin`` of each ADC event.
+
+    The origin is the cumulative scanner moment at the start of the RF pulse
+    preceding the ADC. A refocusing pulse that follows an excitation instead
+    mirrors k about its centre, ``origin = 2 M(t_ref) - origin_before``, so
+    spin-echo encodings such as Stejskal-Tanner diffusion lobes that bracket
+    the refocusing pulse cancel as they do for the spins.
+    """
     adc_events = tuple(program.adc_events if adc_events is None else adc_events)
     origins = np.zeros((len(adc_events), 3), dtype=float)
     rf_events = tuple(program.rf_events)
@@ -2550,15 +2557,8 @@ def _adc_gradient_moment_origins(
     )
     rf_index = -1
     boundary_indices = {}
-    for adc_index, adc in enumerate(adc_events):
-        while (
-            rf_index + 1 < len(rf_events)
-            and rf_events[rf_index + 1].end_s <= adc.start_s + 1e-15
-        ):
-            rf_index += 1
-        if rf_index < 0:
-            continue
-        reference_time = rf_events[rf_index].start_s
+
+    def boundary_moment(reference_time):
         boundary_index = boundary_indices.get(reference_time)
         if boundary_index is None:
             boundary_index = int(np.argmin(np.abs(boundaries - reference_time)))
@@ -2568,8 +2568,66 @@ def _adc_gradient_moment_origins(
                     "RF reference time is not a compiled sequence boundary"
                 )
             boundary_indices[reference_time] = boundary_index
-        origins[adc_index] = moments[boundary_index]
+        return moments[boundary_index]
+
+    roles = _rf_roles_by_start(program, rf_events)
+    rf_origins = {}
+
+    def origin_for(index):
+        cached = rf_origins.get(index)
+        if cached is not None:
+            return cached
+        role, center_s = roles[index]
+        previous = None
+        if role == "refocusing":
+            # Walk back to the excitation (through earlier refocusing pulses).
+            for earlier in range(index - 1, -1, -1):
+                if roles[earlier][0] in ("excitation", "refocusing"):
+                    previous = origin_for(earlier)
+                    break
+        if previous is None:
+            value = boundary_moment(rf_events[index].start_s)
+        else:
+            value = 2.0 * _interpolated_moment(boundaries, moments, center_s) - previous
+        rf_origins[index] = value
+        return value
+
+    for adc_index, adc in enumerate(adc_events):
+        while (
+            rf_index + 1 < len(rf_events)
+            and rf_events[rf_index + 1].end_s <= adc.start_s + 1e-15
+        ):
+            rf_index += 1
+        if rf_index < 0:
+            continue
+        origins[adc_index] = origin_for(rf_index)
     return origins
+
+
+def _interpolated_moment(boundaries, moments, time_s: float) -> np.ndarray:
+    """Exact cumulative moment of piecewise-constant gradients at ``time_s``."""
+    return np.asarray(
+        [np.interp(float(time_s), boundaries, moments[:, axis]) for axis in range(3)]
+    )
+
+
+def _rf_roles_by_start(program: SequenceProgram, rf_events) -> list:
+    """Return ``(role, centre)`` per RF event; only refocusing roles matter."""
+    from .kspace_trajectory import classify_rf_events
+
+    try:
+        pulses = classify_rf_events(program)
+    except Exception:  # pragma: no cover - classification is best effort
+        return [("excitation", float(event.start_s)) for event in rf_events]
+    by_start = {round(pulse.start_s, 12): pulse for pulse in pulses}
+    roles = []
+    for event in rf_events:
+        pulse = by_start.get(round(float(event.start_s), 12))
+        if pulse is None:
+            roles.append(("excitation", float(event.start_s)))
+        else:
+            roles.append((pulse.role, float(pulse.center_s)))
+    return roles
 
 
 def _derive_rf_delimited_dimensions(
